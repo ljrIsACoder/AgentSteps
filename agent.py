@@ -1,3 +1,4 @@
+from inspect import getargs
 import os
 import sqlite3
 import platform
@@ -111,7 +112,7 @@ def tool_node(state: AgentState, config: RunnableConfig) -> dict:
 
 
 def compress_node(state: AgentState, config: RunnableConfig) -> dict:
-    """记忆压缩节点： 使用RemoveMessage销毁历史"""
+    """记忆压缩节点： 结合工具内容回收与语义安全切片"""
     messages = state["messages"]
     configurable = config.get("configurable", {})
     llm = configurable.get("llm")
@@ -120,6 +121,7 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
         raise ValueError("Config 字典中缺少 llm 实例，请检查 build_graph 的依赖注入")
 
     updates = []
+    # ==== 阶段一：工具大文本内容回收 ====
     protext_tail = max(0, len(messages) - 6)
     for i in range(1, protext_tail):
         msg = messages[i]
@@ -133,10 +135,35 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
                 )
             )
 
-    if len(messages) < 6:
+    if len(messages) < 12:
         return {"messages": updates} if updates else {}
 
-    history_to_compress = messages[1:-4]
+    # ==== 阶段二：历史记录截断与总结 ====
+    split_index = len(messages) - 8
+
+    # 寻找语义安全边界
+    # 向上回溯，绝不能把刀看在AI（带有tool_calls）和 Tool 的配对链条中间
+    while split_index > 1:
+        current_msg = messages[split_index]
+        prev_msg = messages[split_index - 1]
+
+        if isinstance(current_msg, ToolMessage):
+            split_index -= 1
+            continue
+
+        if isinstance(prev_msg, AIMessage) and getattr(prev_msg, "tool_calls", None):
+            split_index -= 1
+            continue
+
+        break
+
+    if split_index <= 1:
+        return {"messages": updates} if updates else {}
+
+    history_to_compress = messages[1:split_index]
+    if not history_to_compress:
+        return {"messages": updates} if updates else {}
+
     history_text = "".join([f"[{m.type}]: {m.content}\n" for m in history_to_compress])
 
     ai_msg = llm.invoke([HumanMessage(content=f"提炼核心结论：\n{history_text}")])
@@ -144,7 +171,7 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
     delete_msgs = [RemoveMessage(id=m.id) for m in history_to_compress if m.id]
     summary_msg = AIMessage(content=f"📋 历史摘要:\n{ai_msg.content}")
 
-    return {"messages": delete_msgs + [summary_msg]}
+    return {"messages": updates + delete_msgs + [summary_msg]}
 
 
 def should_continue(state: AgentState) -> str:
@@ -195,4 +222,6 @@ def build_graph(llm, project_dir):
 
     memory = SqliteSaver(conn)
 
-    return workflow.compile(checkpointer=memory).with_config(configurable=configurable)
+    return workflow.compile(
+        checkpointer=memory, interrupt_before=["tool_node"]
+    ).with_config(configurable=configurable)

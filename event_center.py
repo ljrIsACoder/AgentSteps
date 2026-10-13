@@ -1,5 +1,4 @@
 from typing import Any
-from prompt_toolkit import prompt
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import BaseMessage
 
@@ -22,11 +21,6 @@ class ConsoleCallbackHandler(BaseCallbackHandler):
         tool_name = serialized.get("name", "unknown")
         print(f"\n🛠️  模型请求调用工具: {tool_name}")
         print(f"📦 参数: {input_str}")
-
-        # 终端命令安全拦截
-        if tool_name == "run_terminal_command":
-            if prompt("\n是否继续执行终端命令？（Y/N）: ").strip().lower() != "y":
-                raise InterruptedError("用户取消了危险命令的执行")
 
     # [🔥 修改] 对应原 on_tool_end
     def on_tool_end(self, output: str, **kwargs):
