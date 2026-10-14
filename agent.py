@@ -1,6 +1,4 @@
-from inspect import getargs
 import os
-import sqlite3
 import platform
 from string import Template
 from typing import TypedDict, Annotated
@@ -16,7 +14,6 @@ from langchain_core.messages import (
 )
 from langgraph.graph.message import add_messages
 from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.sqlite import SqliteSaver
 
 from tools import (
     read_file,
@@ -180,7 +177,7 @@ def should_continue(state: AgentState) -> str:
     return END
 
 
-def build_graph(llm, project_dir):
+def build_graph(llm, project_dir, memory):
     """对外暴露的工厂函数，用于组装并返回编译好的可执行图"""
     tools_list = [
         read_file,
@@ -216,11 +213,6 @@ def build_graph(llm, project_dir):
     )
     workflow.add_edge("tool_node", "compress_node")
     workflow.add_edge("compress_node", "worker_node")
-
-    db_path = "checkpoints.db"
-    conn = sqlite3.connect(db_path, check_same_thread=False)
-
-    memory = SqliteSaver(conn)
 
     return workflow.compile(
         checkpointer=memory, interrupt_before=["tool_node"]
