@@ -13,7 +13,7 @@ def get_chat_model(
         raise ValueError("未找到 OPENROUTER_API_KEY 环境变量，请在配置文件中设置。")
 
     return ChatOpenAI(
-        name=model_name,
+        model=model_name,
         api_key=SecretStr(api_key),
         base_url="https://openrouter.ai/api/v1",
         max_retries=max_retries,

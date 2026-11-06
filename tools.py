@@ -1,7 +1,9 @@
 import os
 import re
+import subprocess
 from typing import Any
 from langchain_core.tools import tool
+from langchain_core.runnables import RunnableConfig
 from tree_sitter import Parser, Language, Query, QueryCursor
 
 from lanuage_config import LANGUAGE_CONFIGS
@@ -250,12 +252,51 @@ def search_in_file_fuzzy(file_path: str, keywords: list[str]) -> str:
 
 
 @tool
-def run_terminal_command(command: str) -> str:
-    """用于执行终端命令"""
-    import subprocess
+def run_terminal_command(command: str, config: RunnableConfig) -> str:
+    """
+    用于执行终端命令。
+    安全机制：该命令将严格运行在隔离的沙盒容器中，仅挂载当前项目目录。
+    绝对禁止且无法访问宿主机的其他系统级文件。
+    """
+    # 从图引擎的全局配置中抽取出project_dir
+    configurable = config.get("configurable", {})
+    project_dir = configurable.get("project_dir")
+    if not project_dir:
+        return "执行失败：系统无法获取当前挂载的project_dir"
 
-    run_result = subprocess.run(command, shell=True, capture_output=True, text=True)
-    return "执行成功" if run_result.returncode == 0 else run_result.stderr
+    # 拼装 Docker 沙盒命令
+    # --rm: 执行完毕后立刻销毁容器, 不留垃圾
+    # -v: 将宿主机的project_dir映射到容器内部的/workspace
+    # -w: 将容器的默认工作目录设置为 /workspace
+    # python:3.12-slim 包含了基础的python环境和常见的linux命令，非常适合作为沙盒底座
+    docker_cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "-v",
+        f"{project_dir}:/workspace",
+        "-w",
+        "/workspace",
+        "python:3.12-slim",
+        "sh",
+        "-c",
+        command,
+    ]
+
+    try:
+        run_result = subprocess.run(
+            docker_cmd, capture_output=True, text=True, timeout=60
+        )
+        if run_result.returncode == 0:
+            return "执行成功" if run_result.returncode == 0 else run_result.stderr
+        else:
+            return f"执行报错 (退出码 {run_result.returncode}):\n{run_result.stderr}"
+
+    except subprocess.TimeoutExpired:
+        return "执行失败：命令运行超时 (60秒被系统强制终止)。请检查命令是否存在死循环、是否需要交互式输入，或网络请求被阻塞。"
+    except Exception as e:
+        # 捕捉未安装 Docker 等环境异常
+        return f"沙盒系统异常：{str(e)}。请检查宿主机是否已启动 Docker Desktop。"
 
 
 @tool
