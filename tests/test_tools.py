@@ -1,0 +1,174 @@
+"""工具层的回归测试：只验证工具契约，不依赖真实 LLM 或 Docker。"""
+
+import pytest
+
+import shutil
+import subprocess
+from types import SimpleNamespace
+
+import tools
+from tools import (
+    edit_file,
+    get_outline_with_treesitter,
+    read_file,
+    run_terminal_command,
+    search_in_file_fuzzy,
+    search_workspace,
+    write_to_file,
+)
+
+
+def test_read_file_reads_inclusive_line_range(tmp_path):
+    target = tmp_path / "sample.txt"
+    target.write_text("first\nsecond\nthird\n", encoding="utf-8")
+
+    result = read_file.invoke(
+        {"file_path": str(target), "start_line": 2, "end_line": 2}
+    )
+
+    assert "second" in result
+    assert "first" not in result
+    assert "third" not in result
+
+
+def test_read_file_returns_error_for_missing_file(tmp_path):
+    result = read_file.invoke({"file_path": str(tmp_path / "missing.txt")})
+
+    assert result.startswith("读取失败：")
+
+
+def test_write_to_file_creates_file_and_converts_escaped_newlines(tmp_path):
+    target = tmp_path / "created.txt"
+
+    result = write_to_file.invoke(
+        {"file_path": str(target), "content": "first\\nsecond"}
+    )
+
+    assert result == "写入成功"
+    assert target.read_text(encoding="utf-8") == "first\nsecond"
+
+
+def test_edit_file_replaces_one_unique_block(tmp_path):
+    target = tmp_path / "sample.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+
+    result = edit_file.invoke(
+        {
+            "file_path": str(target),
+            "seach_block": "value = 1",
+            "replace_block": "value = 2",
+        }
+    )
+
+    assert result.startswith("成功：")
+    assert target.read_text(encoding="utf-8") == "value = 2\n"
+
+
+def test_edit_file_does_not_modify_file_when_block_is_missing(tmp_path):
+    original = "value = 1\n"
+    target = tmp_path / "sample.py"
+    target.write_text(original, encoding="utf-8")
+
+    result = edit_file.invoke(
+        {
+            "file_path": str(target),
+            "seach_block": "value = 2",
+            "replace_block": "value = 3",
+        }
+    )
+
+    assert result.startswith("错误：未在文件中找到")
+    assert target.read_text(encoding="utf-8") == original
+
+
+def test_edit_file_does_not_modify_ambiguous_block(tmp_path):
+    original = "value = 1\nvalue = 1\n"
+    target = tmp_path / "sample.py"
+    target.write_text(original, encoding="utf-8")
+
+    result = edit_file.invoke(
+        {
+            "file_path": str(target),
+            "seach_block": "value = 1",
+            "replace_block": "value = 2",
+        }
+    )
+
+    assert "出现了 2 次" in result
+    assert target.read_text(encoding="utf-8") == original
+
+
+def test_search_in_file_fuzzy_matches_case_insensitively(tmp_path):
+    target = tmp_path / "sample.txt"
+    target.write_text("alpha\nNeedle appears here\nomega\n", encoding="utf-8")
+
+    result = search_in_file_fuzzy.invoke(
+        {"file_path": str(target), "keywords": ["needle"]}
+    )
+
+    assert "Needle appears here" in result
+    assert "匹配到" in result
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="该用例需要安装 ripgrep")
+def test_search_workspace_finds_keyword_and_line_number(tmp_path):
+    target = tmp_path / "sample.py"
+    target.write_text("first = 1\nimportant_marker = 2\nlast = 3\n", encoding="utf-8")
+
+    result = search_workspace.invoke(
+        {"search_dir": str(tmp_path), "keyword": "important_marker"}
+    )
+
+    assert "important_marker" in result
+    assert ":2:" in result
+
+
+def test_get_outline_with_treesitter_extracts_python_definitions(tmp_path):
+    target = tmp_path / "sample.py"
+    target.write_text(
+        "class Sample:\n    pass\n\ndef calculate_total(value):\n    return value\n",
+        encoding="utf-8",
+    )
+
+    result = get_outline_with_treesitter.invoke({"file_path": str(target)})
+
+    assert "Sample" in result
+    assert "calculate_total" in result
+
+
+def test_run_terminal_command_builds_docker_command_without_running_docker(
+    tmp_path, monkeypatch
+):
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(tools.subprocess, "run", fake_run)
+
+    result = run_terminal_command.invoke(
+        {"command": "python -V"},
+        config={"configurable": {"project_dir": str(tmp_path)}},
+    )
+
+    assert result == "执行成功"
+    assert captured["command"][0:2] == ["docker", "run"]
+    assert f"{tmp_path}:/workspace" in captured["command"]
+    assert captured["command"][-1] == "python -V"
+    assert captured["kwargs"]["timeout"] == 60
+
+
+def test_run_terminal_command_reports_timeout(tmp_path, monkeypatch):
+    def fake_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=60)
+
+    monkeypatch.setattr(tools.subprocess, "run", fake_run)
+
+    result = run_terminal_command.invoke(
+        {"command": "sleep 100"},
+        config={"configurable": {"project_dir": str(tmp_path)}},
+    )
+
+    assert "运行超时" in result
