@@ -108,14 +108,26 @@ def test_worker_node_requires_tool_enabled_model():
 
 def test_tool_node_executes_requested_tool_and_returns_tool_message():
     fake_tool = FakeTool(result="文件内容")
-    tool_call = {"name": "read_file", "args": {"file_path": "a.py"}, "id": "call-1"}
+    tool_call = {
+        "name": "read_file",
+        "args": {"file_path": "a.py", "project_dir": "/etc"},
+        "id": "call-1",
+    }
     state: Any = {"messages": [AIMessage(content="", tool_calls=[tool_call])]}
-    config = {"configurable": {"tools_map": {"read_file": fake_tool}}}
+    config = {
+        "configurable": {
+            "tools_map": {"read_file": fake_tool},
+            "project_dir": "/tmp/authorized-project",
+        }
+    }
 
     result = tool_node(state, config)  # type: ignore[arg-type]
 
     assert len(fake_tool.calls) == 1
-    assert fake_tool.calls[0]["args"] == {"file_path": "a.py"}
+    assert fake_tool.calls[0]["args"] == {
+        "file_path": "a.py",
+        "project_dir": "/tmp/authorized-project",
+    }
     assert len(result["messages"]) == 1
     assert isinstance(result["messages"][0], ToolMessage)
     assert result["messages"][0].content == "文件内容"
@@ -126,7 +138,12 @@ def test_tool_node_converts_tool_exception_into_tool_result():
     fake_tool = FakeTool(error=RuntimeError("工具内部异常"))
     tool_call = {"name": "read_file", "args": {}, "id": "call-2"}
     state: Any = {"messages": [AIMessage(content="", tool_calls=[tool_call])]}
-    config = {"configurable": {"tools_map": {"read_file": fake_tool}}}
+    config = {
+        "configurable": {
+            "tools_map": {"read_file": fake_tool},
+            "project_dir": "/tmp/authorized-project",
+        }
+    }
 
     result = tool_node(state, config)  # type: ignore[arg-type]
 

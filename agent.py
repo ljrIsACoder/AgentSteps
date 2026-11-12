@@ -88,17 +88,23 @@ def tool_node(state: AgentState, config: RunnableConfig) -> dict:
     """工具执行节点"""
     configurable = config.get("configurable", {})
     tools_map = configurable.get("tools_map")
+    project_dir = configurable.get("project_dir")
+
     last_msg = state["messages"][-1]
     tool_msgs = []
 
     if not tools_map:
         raise ValueError("Config 字典中缺少tools_map")
 
+    if not project_dir:
+        raise ValueError("Config 字典中缺少project_dir")
+
     for tc in getattr(last_msg, "tool_calls", []):
         tool_name, tool_args, tool_id = tc["name"], tc["args"], tc["id"]
 
         try:
-            raw_obs = str(tools_map[tool_name].invoke(tool_args, config=config))
+            trusted_tool_args = {**tool_args, "project_dir": project_dir}
+            raw_obs = str(tools_map[tool_name].invoke(trusted_tool_args, config=config))
             obs = raw_obs[:1000] + "\n...[截断]" if len(raw_obs) > 2000 else raw_obs
         except Exception as e:
             obs = f"执行错误：{str(e)}"

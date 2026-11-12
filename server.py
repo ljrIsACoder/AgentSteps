@@ -1,6 +1,7 @@
-import json
 import os
+import json
 import uuid
+from dotenv import load_dotenv
 
 from langchain_core.messages import ToolMessage
 from langchain_core.messages import HumanMessage
@@ -11,6 +12,20 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from agent import build_graph
 from llm import get_chat_model
+from security import resolve_allowed_project_dir
+
+load_dotenv()
+
+
+def _resolve_server_project_dir(requested_dir: str) -> str:
+    """将客户端请求限制在服务端显示配置的工作区根目录内。"""
+    allowed_root = os.getenv("AGENT_WORKSPACE_ROOT")
+
+    if not allowed_root:
+        raise ValueError("服务端未配置AGENT_WORKSPACE_ROOT")
+
+    return str(resolve_allowed_project_dir(requested_dir, allowed_root))
+
 
 app = FastAPI()
 
@@ -39,15 +54,37 @@ async def websocket_endpoint(ws: WebSocket):
                 )
                 continue
 
-            task = payload.get("task", "").strip()
-            project_dir = payload.get("project_dir", "").strip()
+            raw_task = payload.get("task", "")
+            requested_project_dir = payload.get("project_dir", "").strip()
             thread_id = payload.get("thread_id", str(uuid.uuid4()))
 
-            if not os.path.exists(project_dir):
+            if not isinstance(raw_task, str):
+                await ws.send_json(
+                    {"type": "error", "data": {"message": "task 必须是字符串"}}
+                )
+                continue
+
+            task = raw_task.strip()
+
+            if (
+                not isinstance(requested_project_dir, str)
+                or not requested_project_dir.strip()
+            ):
                 await ws.send_json(
                     {
                         "type": "error",
-                        "data": {"message": f"目录 '{project_dir}' 不存在"},
+                        "data": {"message": "project_dir必须是非空字符串"},
+                    }
+                )
+                continue
+
+            try:
+                project_dir = _resolve_server_project_dir(requested_project_dir.strip())
+            except (OSError, RuntimeError, ValueError) as e:
+                await ws.send_json(
+                    {
+                        "type": "error",
+                        "data": {"message": f"项目目录未获取授权或不可用：{e}"},
                     }
                 )
                 continue

@@ -23,7 +23,12 @@ def test_read_file_reads_inclusive_line_range(tmp_path):
     target.write_text("first\nsecond\nthird\n", encoding="utf-8")
 
     result = read_file.invoke(
-        {"file_path": str(target), "start_line": 2, "end_line": 2}
+        {
+            "file_path": str(target),
+            "project_dir": str(tmp_path),
+            "start_line": 2,
+            "end_line": 2,
+        }
     )
 
     assert "second" in result
@@ -32,7 +37,9 @@ def test_read_file_reads_inclusive_line_range(tmp_path):
 
 
 def test_read_file_returns_error_for_missing_file(tmp_path):
-    result = read_file.invoke({"file_path": str(tmp_path / "missing.txt")})
+    result = read_file.invoke(
+        {"file_path": str(tmp_path / "missing.txt"), "project_dir": str(tmp_path)}
+    )
 
     assert result.startswith("读取失败：")
 
@@ -41,7 +48,11 @@ def test_write_to_file_creates_file_and_converts_escaped_newlines(tmp_path):
     target = tmp_path / "created.txt"
 
     result = write_to_file.invoke(
-        {"file_path": str(target), "content": "first\\nsecond"}
+        {
+            "file_path": str(target),
+            "content": "first\\nsecond",
+            "project_dir": str(tmp_path),
+        }
     )
 
     assert result == "写入成功"
@@ -57,6 +68,7 @@ def test_edit_file_replaces_one_unique_block(tmp_path):
             "file_path": str(target),
             "seach_block": "value = 1",
             "replace_block": "value = 2",
+            "project_dir": str(tmp_path),
         }
     )
 
@@ -74,6 +86,7 @@ def test_edit_file_does_not_modify_file_when_block_is_missing(tmp_path):
             "file_path": str(target),
             "seach_block": "value = 2",
             "replace_block": "value = 3",
+            "project_dir": str(tmp_path),
         }
     )
 
@@ -91,6 +104,7 @@ def test_edit_file_does_not_modify_ambiguous_block(tmp_path):
             "file_path": str(target),
             "seach_block": "value = 1",
             "replace_block": "value = 2",
+            "project_dir": str(tmp_path),
         }
     )
 
@@ -103,7 +117,7 @@ def test_search_in_file_fuzzy_matches_case_insensitively(tmp_path):
     target.write_text("alpha\nNeedle appears here\nomega\n", encoding="utf-8")
 
     result = search_in_file_fuzzy.invoke(
-        {"file_path": str(target), "keywords": ["needle"]}
+        {"file_path": str(target), "keywords": ["needle"], "project_dir": str(tmp_path)}
     )
 
     assert "Needle appears here" in result
@@ -116,10 +130,15 @@ def test_search_workspace_finds_keyword_and_line_number(tmp_path):
     target.write_text("first = 1\nimportant_marker = 2\nlast = 3\n", encoding="utf-8")
 
     result = search_workspace.invoke(
-        {"search_dir": str(tmp_path), "keyword": "important_marker"}
+        {
+            "search_dir": str(tmp_path),
+            "keyword": "important_marker",
+            "project_dir": str(tmp_path),
+        }
     )
 
     assert "important_marker" in result
+    print("result==================", result)
     assert ":2:" in result
 
 
@@ -130,7 +149,9 @@ def test_get_outline_with_treesitter_extracts_python_definitions(tmp_path):
         encoding="utf-8",
     )
 
-    result = get_outline_with_treesitter.invoke({"file_path": str(target)})
+    result = get_outline_with_treesitter.invoke(
+        {"file_path": str(target), "project_dir": str(tmp_path)}
+    )
 
     assert "Sample" in result
     assert "calculate_total" in result
@@ -149,8 +170,7 @@ def test_run_terminal_command_builds_docker_command_without_running_docker(
     monkeypatch.setattr(tools.subprocess, "run", fake_run)
 
     result = run_terminal_command.invoke(
-        {"command": "python -V"},
-        config={"configurable": {"project_dir": str(tmp_path)}},
+        {"command": "python -V", "project_dir": str(tmp_path)},
     )
 
     assert result == "执行成功"
@@ -167,8 +187,7 @@ def test_run_terminal_command_reports_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(tools.subprocess, "run", fake_run)
 
     result = run_terminal_command.invoke(
-        {"command": "sleep 100"},
-        config={"configurable": {"project_dir": str(tmp_path)}},
+        {"command": "sleep 100", "project_dir": str(tmp_path)},
     )
 
     assert "运行超时" in result

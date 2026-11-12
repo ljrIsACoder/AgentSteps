@@ -1,19 +1,33 @@
 import os
 import re
 import subprocess
-from typing import Any
-from langchain_core.tools import tool
-from langchain_core.runnables import RunnableConfig
+from typing import Any, Annotated
+from langchain_core.tools import InjectedToolArg, tool
+
+# from langchain_core.runnables import RunnableConfig
 from tree_sitter import Parser, Language, Query, QueryCursor
 
 from lanuage_config import LANGUAGE_CONFIGS
+from security import resolve_project_path, resolve_project_root
+
+
+def _resolve_tool_path(file_path: str, project_dir: str):
+    """解析工具目标路径，并阻止访问授权项目目录之外的文件。"""
+    return resolve_project_path(project_dir, file_path)
 
 
 @tool
-def read_file(file_path: str, start_line: int = 1, end_line: int | None = None) -> str:
+def read_file(
+    file_path: str,
+    project_dir: Annotated[str, InjectedToolArg],
+    start_line: int = 1,
+    end_line: int | None = None,
+) -> str:
     """读取文件的指定行数内容，如果不指定end_line，默认读取整个文件。如果文件过大，请尝试分段读取。"""
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
+        safe_path = _resolve_tool_path(file_path, project_dir)
+
+        with safe_path.open("r", encoding="utf-8") as f:
             lines = f.readlines()
 
         if end_line is None:
@@ -27,31 +41,51 @@ def read_file(file_path: str, start_line: int = 1, end_line: int | None = None) 
             f"--- 文件 {file_path} （行 {start_line} 到 {end_idx} / 共 {len(lines)} 行） --- \n"
             + content
         )
+    except PermissionError as e:
+        return f"权限拒绝：{e}"
     except Exception as e:
         return f"读取失败：{str(e)}"
 
 
 @tool
-def write_to_file(file_path: str, content: str) -> str:
-    """将指定内容写入指定文件"""
-    print("file_path", file_path)
-    with open(file_path, "w", encoding="utf-8") as f:
-        f.write(content.replace("\\n", "\n"))
-    return "写入成功"
+def write_to_file(
+    file_path: str, content: str, project_dir: Annotated[str, InjectedToolArg]
+) -> str:
+    """在授权项目目录内创建或覆盖文件。"""
+    try:
+        safe_path = _resolve_tool_path(file_path, project_dir)
+
+        with safe_path.open("w", encoding="utf-8") as f:
+            f.write(content.replace("\\n", "\n"))
+        return "写入成功"
+
+    except PermissionError as e:
+        return f"权限拒绝：{e}"
+    except Exception as e:
+        return f"写入失败：{str(e)}"
 
 
 @tool
-def edit_file(file_path: str, seach_block: str, replace_block: str) -> str:
+def edit_file(
+    file_path: str,
+    seach_block: str,
+    replace_block: str,
+    project_dir: Annotated[str, InjectedToolArg],
+) -> str:
     """
     通过精准的文本替换来修改现有文件（外壳手术式编辑）。
     当你只需要修改文件中的某几个函数或某几行代码时，必须使用此工具，绝对禁止使用write_to_file全量覆盖。
     """
 
-    if not os.path.exists(file_path):
-        return f"错误：文件 {file_path} 不存在。如果你想创建新文件，请使用 write_to_file 工具。"
-
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
+        safe_path = _resolve_tool_path(file_path, project_dir)
+        if not safe_path.exists():
+            return f"错误：文件 {safe_path} 不存在。如果你想创建新文件，请使用 write_to_file 工具。"
+
+        if not safe_path.is_file():
+            return f"错误：目标路径不是文件：{safe_path}"
+
+        with safe_path.open("r", encoding="utf-8") as f:
             content = f.read()
 
         # 尝试精确定位
@@ -73,10 +107,13 @@ def edit_file(file_path: str, seach_block: str, replace_block: str) -> str:
         # 执行替换
         new_content = content.replace(seach_block, replace_block)
 
-        with open(file_path, "w", encoding="utf-8") as f:
+        with safe_path.open("w", encoding="utf-8") as f:
             f.write(new_content)
 
         return f"成功：已精准修改文件 {file_path}"
+
+    except PermissionError as e:
+        return f"权限拒绝：{e}"
 
     except Exception as e:
         return f"编辑失败：{str(e)}"
@@ -127,17 +164,30 @@ def _process_node(
 
 
 @tool
-def get_outline_with_treesitter(file_path: str):
+def get_outline_with_treesitter(
+    file_path: str, project_dir: Annotated[str, InjectedToolArg]
+):
     """获取代码文件的大纲（提取类、函数、接口等定义），帮助快速了解文件全貌。使用工业级 Tree-sitter解析。"""
-    if not os.path.exists(file_path):
-        return f"错误：文件{file_path} 不存在。"
+    try:
+        safe_path = _resolve_tool_path(file_path, project_dir)
+    except PermissionError as e:
+        return f"权限拒绝：{e}"
+    except Exception as e:
+        return f"获取大纲失败：{e}"
 
+    if not safe_path.exists():
+        return f"错误：文件{safe_path} 不存在。"
+
+    if not safe_path.is_file():
+        return f"错误：错误路径不是文件：{safe_path}"
+
+    file_path = str(safe_path)
     ext = os.path.splitext(file_path)[1].lower()
 
     if Parser and Language and Query and QueryCursor and ext in LANGUAGE_CONFIGS:
         try:
-            config = LANGUAGE_CONFIGS[ext]
-            raw_lang = config["language"]()
+            language_config = LANGUAGE_CONFIGS[ext]
+            raw_lang = language_config["language"]()
             # 兼容处理：有的新版本包直接返回 Language 对象，老版本返回 PyCapsule
             if isinstance(raw_lang, Language):
                 lang = raw_lang
@@ -145,7 +195,7 @@ def get_outline_with_treesitter(file_path: str):
                 # 如果是 PyCapsule，则需要用 Language 类显式包装一层
                 lang = Language(raw_lang)
 
-            query_str = config["query"]
+            query_str = language_config["query"]
             parser = Parser(lang)
             with open(file_path, "r", encoding="utf-8") as f:
                 code_bytes = f.read().encode("utf-8")
@@ -216,13 +266,17 @@ def get_outline_with_treesitter(file_path: str):
 
 
 @tool
-def search_in_file_fuzzy(file_path: str, keywords: list[str]) -> str:
+def search_in_file_fuzzy(
+    file_path: str, keywords: list[str], project_dir: Annotated[str, InjectedToolArg]
+) -> str:
     """
     在指定文件夹中搜索多个可能得关键词（传入列表）, 只要命中任意一个关键词就会返回该行及其上下文。
     这能大幅提高搜索命中率。例如 keywords=['login', 'auth', signin']
     """
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
+        safe_path = _resolve_tool_path(file_path, project_dir)
+
+        with safe_path.open("r", encoding="utf-8") as f:
             lines = f.readlines()
 
         results = []
@@ -247,22 +301,26 @@ def search_in_file_fuzzy(file_path: str, keywords: list[str]) -> str:
 
         return final_result
 
+    except PermissionError as e:
+        return f"权限拒绝：{e}"
+
     except Exception as e:
         return f"搜索失败：{str(e)}"
 
 
 @tool
-def run_terminal_command(command: str, config: RunnableConfig) -> str:
+def run_terminal_command(
+    command: str, project_dir: Annotated[str, InjectedToolArg]
+) -> str:
     """
     用于执行终端命令。
     安全机制：该命令将严格运行在隔离的沙盒容器中，仅挂载当前项目目录。
     绝对禁止且无法访问宿主机的其他系统级文件。
     """
-    # 从图引擎的全局配置中抽取出project_dir
-    configurable = config.get("configurable", {})
-    project_dir = configurable.get("project_dir")
-    if not project_dir:
-        return "执行失败：系统无法获取当前挂载的project_dir"
+    try:
+        project_root = resolve_project_root(project_dir)
+    except Exception as e:
+        return f"执行失败：无效的项目目录：{e}"
 
     # 拼装 Docker 沙盒命令
     # --rm: 执行完毕后立刻销毁容器, 不留垃圾
@@ -274,7 +332,7 @@ def run_terminal_command(command: str, config: RunnableConfig) -> str:
         "run",
         "--rm",
         "-v",
-        f"{project_dir}:/workspace",
+        f"{project_root}:/workspace",
         "-w",
         "/workspace",
         "python:3.12-slim",
@@ -301,21 +359,29 @@ def run_terminal_command(command: str, config: RunnableConfig) -> str:
 
 @tool
 def search_workspace(
-    search_dir: str, keyword: str, include_ignored: bool = False
+    search_dir: str,
+    keyword: str,
+    project_dir: Annotated[str, InjectedToolArg],
+    include_ignored: bool = False,
 ) -> str:
     """
     在整个项目目录中进行全局文本搜索，快速定位特定的代码定义或文本片段所在的具体文件和行号。
     当不知道目标代码在哪个文件时，必须优先调用此工具
     """
-    import os
-    import subprocess
+    try:
+        safe_search_dir = _resolve_tool_path(search_dir, project_dir)
 
-    if not os.path.exists(search_dir):
-        return f"错误：目录{search_dir} 不存在"
+    except PermissionError as e:
+        return f"权限拒绝：{e}"
+    except Exception as e:
+        return f"搜索目录无效：{e}"
+
+    if not safe_search_dir.is_dir():
+        return f"错误：目录{safe_search_dir} 不存在或不是目录"
 
     try:
         # 优先尝试使用 rg (ripgrep), 速度极快，且默认会忽略.git 和 .gitignore 中配置的目录 （如 node_modules）
-        cmd = ["rg", "-n", "-C", "1", keyword, search_dir]
+        cmd = ["rg", "-n", "-C", "1"]
 
         if include_ignored:
             cmd.extend(
@@ -331,6 +397,9 @@ def search_workspace(
                 ]
             )
 
+        # 结束选项解析，避免keyword以'-'开头时被解释为命令参数
+        cmd.extend(["--", keyword, str(safe_search_dir)])
+
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         output = result.stdout
     except FileNotFoundError:
@@ -344,9 +413,10 @@ def search_workspace(
                 "--exclude-dir=.git",
                 "--exclude-dir=node_modules",
                 "--exclude-dir=dist",
-                "exclude-dir=.venv",
+                "--exclude-dir=.venv",
+                "--",
                 keyword,
-                search_dir,
+                str(safe_search_dir),
             ]
 
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
