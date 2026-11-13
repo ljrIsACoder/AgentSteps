@@ -145,7 +145,7 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
     split_index = len(messages) - 8
 
     # 寻找语义安全边界
-    # 向上回溯，绝不能把刀看在AI（带有tool_calls）和 Tool 的配对链条中间
+    # 向上回溯，绝不能把刀砍在AI（带有tool_calls）和 Tool 的配对链条中间
     while split_index > 1:
         current_msg = messages[split_index]
         prev_msg = messages[split_index - 1]

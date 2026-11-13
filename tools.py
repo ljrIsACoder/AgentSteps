@@ -1,10 +1,10 @@
 import os
 import re
+import uuid
 import subprocess
 from typing import Any, Annotated
 from langchain_core.tools import InjectedToolArg, tool
 
-# from langchain_core.runnables import RunnableConfig
 from tree_sitter import Parser, Language, Query, QueryCursor
 
 from lanuage_config import LANGUAGE_CONFIGS
@@ -38,7 +38,7 @@ def read_file(
 
         content = "".join(lines[start_idx:end_idx])
         return (
-            f"--- 文件 {file_path} （行 {start_line} 到 {end_idx} / 共 {len(lines)} 行） --- \n"
+            f"--- 文件 {safe_path} （行 {start_idx} 到 {end_idx} / 共 {len(lines)} 行） --- \n"
             + content
         )
     except PermissionError as e:
@@ -313,26 +313,62 @@ def run_terminal_command(
     command: str, project_dir: Annotated[str, InjectedToolArg]
 ) -> str:
     """
-    用于执行终端命令。
-    安全机制：该命令将严格运行在隔离的沙盒容器中，仅挂载当前项目目录。
-    绝对禁止且无法访问宿主机的其他系统级文件。
+    在限制权限、网络和资源的Docker沙盒中执行命令。
     """
     try:
         project_root = resolve_project_root(project_dir)
-    except Exception as e:
-        return f"执行失败：无效的项目目录：{e}"
+        if not hasattr(os, "getuid") or not hasattr(os, "getgid"):
+            return "执行失败：当前仅支持 macOS/Linux 宿主机"
+        uid, gid = os.getuid(), os.getgid()
+        if uid == 0:
+            return "执行失败：请使用非 root 用户启动 Agent"
+    except (OSError, ValueError) as exc:
+        return f"执行失败：无效的项目目录：{exc}"
 
     # 拼装 Docker 沙盒命令
     # --rm: 执行完毕后立刻销毁容器, 不留垃圾
+    # --name: 给容器生成唯一名称
+    # --pull=never: 禁止执行时自动拉取镜像
+    # --network=none: 禁用外部网络连接
+    # --user UID:GID: 以非 root 身份运行
+    # --cap-drop=ALL: 移除 Linux Capabilities
+    # --security-opt=no-new-privileges: 阻止执行过程中获取新权限
+    # --read-only: 容器根文件系统只读
+    # --tmpfs: 提供容量受限的临时空间
+    # --memory=512m: 限制容器内存
+    # --memory-swap=512m: 内存与 Swap 总量限制为 512 MB
+    # --cpus=1.0: 限制容器 CPU 使用量
+    # --pids-limit=64: 限制进程数量
     # -v: 将宿主机的project_dir映射到容器内部的/workspace
     # -w: 将容器的默认工作目录设置为 /workspace
     # python:3.12-slim 包含了基础的python环境和常见的linux命令，非常适合作为沙盒底座
+
+    container_name = f"agent-sandbox-{uuid.uuid4().hex[:12]}"
     docker_cmd = [
         "docker",
         "run",
         "--rm",
+        "--name",
+        container_name,
+        "--pull=never",
+        "--network=none",
+        "--user",
+        f"{uid}:{gid}",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
+        "--memory=512m",
+        "--memory-swap=512m",
+        "--cpus=1.0",
+        "--pids-limit=64",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "PYTHONDONTWRITEBYTECODE=1",
         "-v",
-        f"{project_root}:/workspace",
+        f"{project_root}:/workspace:rw",
         "-w",
         "/workspace",
         "python:3.12-slim",
@@ -340,7 +376,6 @@ def run_terminal_command(
         "-c",
         command,
     ]
-
     try:
         run_result = subprocess.run(
             docker_cmd, capture_output=True, text=True, timeout=60
@@ -351,7 +386,18 @@ def run_terminal_command(
             return f"执行报错 (退出码 {run_result.returncode}):\n{run_result.stderr}"
 
     except subprocess.TimeoutExpired:
-        return "执行失败：命令运行超时 (60秒被系统强制终止)。请检查命令是否存在死循环、是否需要交互式输入，或网络请求被阻塞。"
+        try:
+            cleanup = subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if cleanup.returncode != 0 and "No such container" not in cleanup.stderr:
+                return f"执行失败：命令运行超时；容器清理未确认成功：{container_name}"
+        except (OSError, subprocess.TimeoutExpired):
+            return f"执行失败：命令运行超时；容器清理失败：{container_name}"
+        return "执行失败：命令运行超时 (60秒)，已尝试清理容器"
     except Exception as e:
         # 捕捉未安装 Docker 等环境异常
         return f"沙盒系统异常：{str(e)}。请检查宿主机是否已启动 Docker Desktop。"

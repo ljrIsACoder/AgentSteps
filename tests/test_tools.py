@@ -160,6 +160,9 @@ def test_get_outline_with_treesitter_extracts_python_definitions(tmp_path):
 def test_run_terminal_command_builds_docker_command_without_running_docker(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(tools.os, "getuid", lambda: 501)
+    monkeypatch.setattr(tools.os, "getgid", lambda: 20)
+
     captured = {}
 
     def fake_run(command, **kwargs):
@@ -175,12 +178,15 @@ def test_run_terminal_command_builds_docker_command_without_running_docker(
 
     assert result == "执行成功"
     assert captured["command"][0:2] == ["docker", "run"]
-    assert f"{tmp_path}:/workspace" in captured["command"]
+    assert f"{tmp_path.resolve()}:/workspace:rw" in captured["command"]
     assert captured["command"][-1] == "python -V"
     assert captured["kwargs"]["timeout"] == 60
 
 
 def test_run_terminal_command_reports_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools.os, "getuid", lambda: 501)
+    monkeypatch.setattr(tools.os, "getgid", lambda: 20)
+
     def fake_run(*args, **kwargs):
         raise subprocess.TimeoutExpired(cmd=args[0], timeout=60)
 
