@@ -8,6 +8,7 @@ from langchain_core.tools import InjectedToolArg, tool
 from tree_sitter import Parser, Language, Query, QueryCursor
 
 from lanuage_config import LANGUAGE_CONFIGS
+from tool_result import ToolResult, ErrorCode
 from security import resolve_project_path, resolve_project_root
 
 
@@ -16,14 +17,37 @@ def _resolve_tool_path(file_path: str, project_dir: str):
     return resolve_project_path(project_dir, file_path)
 
 
+def _tool_ok(**data: Any) -> dict[str, Any]:
+    """构建标准成功结果"""
+    return ToolResult.ok(data).model_dump(mode="json")
+
+
+def _tool_fail(
+    code: ErrorCode,
+    message: str,
+    retryable: bool = False,
+    *,
+    data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构建标准失败结果"""
+    return ToolResult.fail(
+        code=code, message=message, retryable=retryable, data=data
+    ).model_dump(mode="json")
+
+
 @tool
 def read_file(
     file_path: str,
     project_dir: Annotated[str, InjectedToolArg],
     start_line: int = 1,
     end_line: int | None = None,
-) -> str:
+) -> dict[str, Any]:
     """读取文件的指定行数内容，如果不指定end_line，默认读取整个文件。如果文件过大，请尝试分段读取。"""
+    if start_line < 1 or (end_line is not None and end_line < start_line):
+        return ToolResult.fail(
+            ErrorCode.INVALID_ARGUMENT, "start_line必须>=1,且end_line不得小于start_line"
+        ).model_dump(mode="json")
+
     try:
         safe_path = _resolve_tool_path(file_path, project_dir)
 
@@ -36,33 +60,58 @@ def read_file(
         start_idx = max(0, start_line - 1)
         end_idx = min(len(lines), end_line)
 
-        content = "".join(lines[start_idx:end_idx])
-        return (
-            f"--- 文件 {safe_path} （行 {start_idx} 到 {end_idx} / 共 {len(lines)} 行） --- \n"
-            + content
+        result = ToolResult.ok(
+            {
+                "file_path": str(safe_path),
+                "start_line": start_line,
+                "end_line": end_idx,
+                "total_lines": len(lines),
+                "content": "".join(lines[start_idx:end_idx]),
+            }
         )
+        return result.model_dump(mode="json")
     except PermissionError as e:
-        return f"权限拒绝：{e}"
-    except Exception as e:
-        return f"读取失败：{str(e)}"
+        error = ToolResult.fail(ErrorCode.PERMISSION_DENIED, str(e))
+    except FileNotFoundError as e:
+        error = ToolResult.fail(ErrorCode.FILE_NOT_FOUND, str(e))
+    except (ValueError, IsADirectoryError, NotADirectoryError) as e:
+        error = ToolResult.fail(ErrorCode.INVALID_ARGUMENT, str(e))
+    except (OSError, UnicodeError) as e:
+        error = ToolResult.fail(ErrorCode.IO_ERROR, str(e))
+
+    return error.model_dump(mode="json")
 
 
 @tool
 def write_to_file(
     file_path: str, content: str, project_dir: Annotated[str, InjectedToolArg]
-) -> str:
+) -> dict[str, Any]:
     """在授权项目目录内创建或覆盖文件。"""
     try:
         safe_path = _resolve_tool_path(file_path, project_dir)
 
-        with safe_path.open("w", encoding="utf-8") as f:
-            f.write(content.replace("\\n", "\n"))
-        return "写入成功"
+        if safe_path.is_dir():
+            return _tool_fail(
+                ErrorCode.INVALID_ARGUMENT, "目标路径是目录，不能写入文件"
+            )
 
+        existed = safe_path.exists()
+        text = content.replace("\\n", "\n")
+
+        with safe_path.open("w", encoding="utf-8") as f:
+            f.write(text)
+
+        return _tool_ok(
+            file_path=str(safe_path), characters_written=len(text), overwritten=existed
+        )
     except PermissionError as e:
-        return f"权限拒绝：{e}"
-    except Exception as e:
-        return f"写入失败：{str(e)}"
+        return _tool_fail(ErrorCode.PERMISSION_DENIED, str(e))
+    except FileNotFoundError as e:
+        return _tool_fail(ErrorCode.FILE_NOT_FOUND, str(e))
+    except (OSError, UnicodeError) as e:
+        return _tool_fail(ErrorCode.IO_ERROR, str(e))
+    except ValueError as e:
+        return _tool_fail(ErrorCode.INVALID_ARGUMENT, str(e))
 
 
 @tool
@@ -71,38 +120,43 @@ def edit_file(
     seach_block: str,
     replace_block: str,
     project_dir: Annotated[str, InjectedToolArg],
-) -> str:
+) -> dict[str, Any]:
     """
     通过精准的文本替换来修改现有文件（外壳手术式编辑）。
     当你只需要修改文件中的某几个函数或某几行代码时，必须使用此工具，绝对禁止使用write_to_file全量覆盖。
     """
 
+    if not seach_block:
+        return _tool_fail(ErrorCode.INVALID_ARGUMENT, "seach_block不能为空")
+
     try:
         safe_path = _resolve_tool_path(file_path, project_dir)
         if not safe_path.exists():
-            return f"错误：文件 {safe_path} 不存在。如果你想创建新文件，请使用 write_to_file 工具。"
+            return _tool_fail(
+                ErrorCode.FILE_NOT_FOUND, f"错误：文件 {safe_path} 不存在。"
+            )
 
         if not safe_path.is_file():
-            return f"错误：目标路径不是文件：{safe_path}"
+            return _tool_fail(
+                ErrorCode.INVALID_ARGUMENT, f"错误：目标路径不是文件：{safe_path}"
+            )
 
         with safe_path.open("r", encoding="utf-8") as f:
             content = f.read()
 
-        # 尝试精确定位
-        if seach_block not in content:
-            # 常见错误：大模型可能漏掉了缩进或多加了空行，提供友好的错误排查提示
-            return (
-                "错误：未在文件中找到完全匹配的 search_block。\n"
-                "【排查建议】\n"
-                "1. 请确保 search_block 包含了目标行前后的完整缩进（空格或 Tab）。\n"
-                "2. 确保没有多余或遗漏的空行。\n"
-                "3. 建议先使用 read_file 准确读取目标行，复制原文作为 search_block。"
-            )
-
         # 统计出现次数，防止误替换多处相同代码
         occurrences = content.count(seach_block)
+        if occurrences == 0:
+            return _tool_fail(
+                ErrorCode.TEXT_NOT_FOUND,
+                "未找到完全匹配的代码片段，请重新读取文件后定位",
+            )
+
         if occurrences > 1:
-            return f"错误：search_block 在文件中出现了 {occurrences} 次，无法确定要替换哪一处。请在 search_block 中包含更多的上下文代码以确保唯一性。"
+            return _tool_fail(
+                ErrorCode.AMBIGUOUS_MATCH,
+                f"目标代码出现{occurrences}次，请提供更多上下文",
+            )
 
         # 执行替换
         new_content = content.replace(seach_block, replace_block)
@@ -110,13 +164,21 @@ def edit_file(
         with safe_path.open("w", encoding="utf-8") as f:
             f.write(new_content)
 
-        return f"成功：已精准修改文件 {file_path}"
+        return _tool_ok(
+            file_path=str(safe_path),
+            replace_count=1,
+            characters_before=len(content),
+            characters_after=len(new_content),
+        )
 
     except PermissionError as e:
-        return f"权限拒绝：{e}"
-
-    except Exception as e:
-        return f"编辑失败：{str(e)}"
+        return _tool_fail(ErrorCode.PERMISSION_DENIED, str(e))
+    except FileNotFoundError as e:
+        return _tool_fail(ErrorCode.FILE_NOT_FOUND, str(e))
+    except (OSError, UnicodeError) as e:
+        return _tool_fail(ErrorCode.IO_ERROR, str(e))
+    except ValueError as e:
+        return _tool_fail(ErrorCode.INVALID_ARGUMENT, str(e))
 
 
 def _process_node(
@@ -166,20 +228,18 @@ def _process_node(
 @tool
 def get_outline_with_treesitter(
     file_path: str, project_dir: Annotated[str, InjectedToolArg]
-):
+) -> dict[str, Any]:
     """获取代码文件的大纲（提取类、函数、接口等定义），帮助快速了解文件全貌。使用工业级 Tree-sitter解析。"""
     try:
         safe_path = _resolve_tool_path(file_path, project_dir)
     except PermissionError as e:
-        return f"权限拒绝：{e}"
-    except Exception as e:
-        return f"获取大纲失败：{e}"
+        return _tool_fail(ErrorCode.PERMISSION_DENIED, str(e))
 
     if not safe_path.exists():
-        return f"错误：文件{safe_path} 不存在。"
+        return _tool_fail(ErrorCode.FILE_NOT_FOUND, "文件未找到")
 
     if not safe_path.is_file():
-        return f"错误：错误路径不是文件：{safe_path}"
+        return _tool_fail(ErrorCode.INVALID_ARGUMENT, f"{safe_path} 不是文件")
 
     file_path = str(safe_path)
     ext = os.path.splitext(file_path)[1].lower()
@@ -229,15 +289,31 @@ def get_outline_with_treesitter(
             outline_items.sort(key=lambda x: x[0])
 
             if not outline_items:
-                return f"文件：{file_path} 解析成功，但未发现明显的类或函数定义。"
+                return _tool_ok(
+                    file_path=safe_path,
+                    parser="tree_sitter",
+                    definition_count=0,
+                    content="",
+                    truncated=False,
+                )
 
             result = f"--- {file_path} 文件大纲 （Tree-sitter 精确解析）---\n"
             result += "\n".join([item[1] for item in outline_items])
-            if len(result) > 2000:
-                return result[:2000] + "\n...[大纲过长，已截断]..."
-            return result
-        except Exception as e:
-            print(f"Tree-sitter 解析失败， 降级到正则模式: {e}")
+
+            truncated = len(result) > 2000
+            return _tool_ok(
+                file_path=safe_path,
+                parser="tree_sitter",
+                definition_count=len(outline_items),
+                content=result[:2000] if truncated else result,
+                truncated=truncated,
+            )
+        except PermissionError as exc:
+            return _tool_fail(ErrorCode.PERMISSION_DENIED, str(exc))
+        except ValueError as exc:
+            return _tool_fail(ErrorCode.INVALID_ARGUMENT, str(exc))
+        except OSError as exc:
+            return _tool_fail(ErrorCode.IO_ERROR, str(exc))
 
     try:
         with open(file_path, "r", encoding="utf-8") as f:
@@ -255,24 +331,46 @@ def get_outline_with_treesitter(
                 outline.append(f"{i + 1}: {line.strip()}")
 
         if not outline:
-            return "未提取到明显的类或函数定义。"
-
+            return _tool_ok(
+                file_path=file_path,
+                parser="regex",
+                definition_count=0,
+                content="",
+                truncated=False,
+            )
         result = f"--- {file_path} 文件大纲 (正则模式) ---\n" + "\n".join(outline)
-        if len(result) > 2000:
-            return result[:2000] + "\n...[大纲过长，已截断]..."
-        return result
-    except Exception as e:
-        return f"获取大纲失败: {str(e)}"
+
+        truncated = len(result) > 2000
+
+        return _tool_ok(
+            file_path=file_path,
+            parser="regex",
+            definition_count=len(outline),
+            content=result[:2000] if truncated else result,
+            truncated=truncated,
+        )
+    except PermissionError as exc:
+        return _tool_fail(ErrorCode.PERMISSION_DENIED, str(exc))
+    except FileNotFoundError as exc:
+        return _tool_fail(ErrorCode.FILE_NOT_FOUND, str(exc))
+    except (OSError, UnicodeError) as exc:
+        return _tool_fail(ErrorCode.IO_ERROR, str(exc))
+    except Exception as exc:
+        return _tool_fail(ErrorCode.TOOL_EXECUTION_ERROR, str(exc))
 
 
 @tool
 def search_in_file_fuzzy(
     file_path: str, keywords: list[str], project_dir: Annotated[str, InjectedToolArg]
-) -> str:
+) -> dict[str, Any]:
     """
     在指定文件夹中搜索多个可能得关键词（传入列表）, 只要命中任意一个关键词就会返回该行及其上下文。
     这能大幅提高搜索命中率。例如 keywords=['login', 'auth', signin']
     """
+    valid_keywords = [kw for kw in keywords if kw.strip()]
+    if not valid_keywords:
+        return _tool_fail(ErrorCode.INVALID_ARGUMENT, "keywords至少需要一个非空关键词")
+
     try:
         safe_path = _resolve_tool_path(file_path, project_dir)
 
@@ -289,41 +387,58 @@ def search_in_file_fuzzy(
                 hit_words = [kw for kw in keywords if kw.lower() in line.lower()]
                 results.append(f"--- 匹配到 {hit_words} (附近行) ---\n{context}")
 
-        if not results:
-            return f"文件中未找到包含{keywords}中任意一个词的内容"
-
         final_result = "\n".join(results)
-        if len(final_result) > 2000:
-            return (
-                final_result[:2000]
-                + "\n...[搜索结果过多，已截断，请尝试更精确的关键词]..."
-            )
+        truncated = len(final_result) > 2000
 
-        return final_result
-
+        return _tool_ok(
+            file_path=str(safe_path),
+            keywords=valid_keywords,
+            match_count=len(results),
+            content=final_result[:2000] if truncated else final_result,
+        )
     except PermissionError as e:
-        return f"权限拒绝：{e}"
-
-    except Exception as e:
-        return f"搜索失败：{str(e)}"
+        return _tool_fail(ErrorCode.PERMISSION_DENIED, str(e))
+    except FileNotFoundError as e:
+        return _tool_fail(ErrorCode.FILE_NOT_FOUND, str(e))
+    except (OSError, UnicodeError) as e:
+        return _tool_fail(ErrorCode.IO_ERROR, str(e))
+    except ValueError as e:
+        return _tool_fail(ErrorCode.INVALID_ARGUMENT, str(e))
 
 
 @tool
 def run_terminal_command(
-    command: str, project_dir: Annotated[str, InjectedToolArg]
-) -> str:
-    """
-    在限制权限、网络和资源的Docker沙盒中执行命令。
-    """
+    command: str,
+    project_dir: Annotated[str, InjectedToolArg],
+) -> dict[str, Any]:
+    """在受限 Docker 沙盒内执行命令，返回结构化结果。"""
+    if not command.strip():
+        return _tool_fail(
+            ErrorCode.INVALID_ARGUMENT,
+            "终端命令不能为空",
+        )
+
     try:
         project_root = resolve_project_root(project_dir)
+
         if not hasattr(os, "getuid") or not hasattr(os, "getgid"):
-            return "执行失败：当前仅支持 macOS/Linux 宿主机"
+            return _tool_fail(
+                ErrorCode.TOOL_UNAVAILABLE,
+                "当前仅支持 macOS/Linux 宿主机",
+            )
+
         uid, gid = os.getuid(), os.getgid()
+
         if uid == 0:
-            return "执行失败：请使用非 root 用户启动 Agent"
+            return _tool_fail(
+                ErrorCode.PERMISSION_DENIED,
+                "请使用非 root 用户启动 Agent",
+            )
+
     except (OSError, ValueError) as exc:
-        return f"执行失败：无效的项目目录：{exc}"
+        return _tool_fail(ErrorCode.INVALID_ARGUMENT, str(exc))
+
+    container_name = f"agent-sandbox-{uuid.uuid4().hex[:12]}"
 
     # 拼装 Docker 沙盒命令
     # --rm: 执行完毕后立刻销毁容器, 不留垃圾
@@ -342,8 +457,6 @@ def run_terminal_command(
     # -v: 将宿主机的project_dir映射到容器内部的/workspace
     # -w: 将容器的默认工作目录设置为 /workspace
     # python:3.12-slim 包含了基础的python环境和常见的linux命令，非常适合作为沙盒底座
-
-    container_name = f"agent-sandbox-{uuid.uuid4().hex[:12]}"
     docker_cmd = [
         "docker",
         "run",
@@ -376,16 +489,38 @@ def run_terminal_command(
         "-c",
         command,
     ]
+
     try:
-        run_result = subprocess.run(
-            docker_cmd, capture_output=True, text=True, timeout=60
+        result = subprocess.run(
+            docker_cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
-        if run_result.returncode == 0:
-            return "执行成功" if run_result.returncode == 0 else run_result.stderr
-        else:
-            return f"执行报错 (退出码 {run_result.returncode}):\n{run_result.stderr}"
+
+        stdout = result.stdout or ""
+        stderr = result.stderr or ""
+
+        output_data = {
+            "exit_code": result.returncode,
+            "stdout": stdout[:1000],
+            "stderr": stderr[:1000],
+            "stdout_truncated": len(stdout) > 1000,
+            "stderr_truncated": len(stderr) > 1000,
+        }
+
+        if result.returncode == 0:
+            return _tool_ok(**output_data)
+
+        return _tool_fail(
+            ErrorCode.COMMAND_FAILED,
+            f"终端命令执行失败，退出码：{result.returncode}",
+            data=output_data,
+        )
 
     except subprocess.TimeoutExpired:
+        cleanup_confirmed = False
+
         try:
             cleanup = subprocess.run(
                 ["docker", "rm", "-f", container_name],
@@ -393,14 +528,39 @@ def run_terminal_command(
                 text=True,
                 timeout=10,
             )
-            if cleanup.returncode != 0 and "No such container" not in cleanup.stderr:
-                return f"执行失败：命令运行超时；容器清理未确认成功：{container_name}"
+
+            cleanup_confirmed = cleanup.returncode == 0 or "No such container" in (
+                cleanup.stderr or ""
+            )
         except (OSError, subprocess.TimeoutExpired):
-            return f"执行失败：命令运行超时；容器清理失败：{container_name}"
-        return "执行失败：命令运行超时 (60秒)，已尝试清理容器"
-    except Exception as e:
-        # 捕捉未安装 Docker 等环境异常
-        return f"沙盒系统异常：{str(e)}。请检查宿主机是否已启动 Docker Desktop。"
+            pass
+
+        return _tool_fail(
+            ErrorCode.TIMEOUT,
+            "终端命令执行超过 60 秒",
+            data={
+                "container_name": container_name,
+                "cleanup_confirmed": cleanup_confirmed,
+            },
+        )
+
+    except FileNotFoundError:
+        return _tool_fail(
+            ErrorCode.TOOL_UNAVAILABLE,
+            "未找到 Docker CLI，请检查 Docker 是否安装",
+        )
+
+    except OSError as exc:
+        return _tool_fail(
+            ErrorCode.IO_ERROR,
+            str(exc),
+        )
+
+    except Exception as exc:
+        return _tool_fail(
+            ErrorCode.TOOL_EXECUTION_ERROR,
+            str(exc),
+        )
 
 
 @tool
@@ -409,50 +569,52 @@ def search_workspace(
     keyword: str,
     project_dir: Annotated[str, InjectedToolArg],
     include_ignored: bool = False,
-) -> str:
-    """
-    在整个项目目录中进行全局文本搜索，快速定位特定的代码定义或文本片段所在的具体文件和行号。
-    当不知道目标代码在哪个文件时，必须优先调用此工具
-    """
-    try:
-        safe_search_dir = _resolve_tool_path(search_dir, project_dir)
-
-    except PermissionError as e:
-        return f"权限拒绝：{e}"
-    except Exception as e:
-        return f"搜索目录无效：{e}"
-
-    if not safe_search_dir.is_dir():
-        return f"错误：目录{safe_search_dir} 不存在或不是目录"
+) -> dict[str, Any]:
+    """在授权项目目录内进行全局文本搜索。"""
+    if not keyword:
+        return _tool_fail(
+            ErrorCode.INVALID_ARGUMENT,
+            "搜索关键词不能为空",
+        )
 
     try:
-        # 优先尝试使用 rg (ripgrep), 速度极快，且默认会忽略.git 和 .gitignore 中配置的目录 （如 node_modules）
+        safe_dir = _resolve_tool_path(search_dir, project_dir)
+
+        if not safe_dir.is_dir():
+            return _tool_fail(
+                ErrorCode.INVALID_ARGUMENT,
+                f"搜索目录不存在或不是目录：{safe_dir}",
+            )
+
         cmd = ["rg", "-n", "-C", "1"]
 
         if include_ignored:
             cmd.extend(
                 [
-                    "--no-ignore",  # 无视 .gitignore
-                    "--hidden",  # 包含隐藏文件 (如 .env, .github)
+                    "--no-ignore",
+                    "--hidden",
                     "-g",
-                    "!node_modules/**",  # [安全兜底] 无论如何绝对不搜 node_modules
+                    "!node_modules/**",
                     "-g",
-                    "!.git/**",  # [安全兜底] 无论如何绝对不搜 .git
+                    "!.git/**",
                     "-g",
-                    "!.venv/**",  # [安全兜底] 无论如何绝对不搜 Python 虚拟环境
+                    "!.venv/**",
                 ]
             )
 
-        # 结束选项解析，避免keyword以'-'开头时被解释为命令参数
-        cmd.extend(["--", keyword, str(safe_search_dir)])
+        cmd.extend(["--", keyword, str(safe_dir)])
 
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        output = result.stdout
-    except FileNotFoundError:
         try:
-            # 如果没有安装 rg，降级使用原生 grep (macOS/Linux 标配)
-            # 手动排除常见的干扰目录，防止大项目把 Token 撑爆
-            cmd = [
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            engine = "rg"
+
+        except FileNotFoundError:
+            grep_cmd = [
                 "grep",
                 "-rnC",
                 "1",
@@ -462,23 +624,56 @@ def search_workspace(
                 "--exclude-dir=.venv",
                 "--",
                 keyword,
-                str(safe_search_dir),
+                str(safe_dir),
             ]
 
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-            output = result.stdout
-        except FileNotFoundError:
-            return "错误：系统中未安装 ripgrep (rg) 或 grep。请在宿主机安装 ripgrep 以启用全局搜索。"
+            try:
+                result = subprocess.run(
+                    grep_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                engine = "grep"
+            except FileNotFoundError:
+                return _tool_fail(
+                    ErrorCode.TOOL_UNAVAILABLE,
+                    "未安装 rg 或 grep，无法执行全局搜索",
+                )
 
-    if result.returncode == 0 and output.strip():
-        max_length = 2500
-        if len(output) > max_length:
-            return (
-                output[:max_length]
-                + "\n\n...[匹配结果过多，已截断，请尝试给大模型传入更精确的 keyword]..."
+        if result.returncode == 1:
+            return _tool_ok(
+                search_dir=str(safe_dir),
+                keyword=keyword,
+                engine=engine,
+                match_found=False,
+                content="",
+                truncated=False,
             )
-        return output
-    elif result.returncode == 1:
-        return f"全局搜索完成：未在 {search_dir} 中找到与 '{keyword}' 匹配的结果。请尝试其他关键字。"
-    else:
-        return f"搜索命令执行异常：{result.stderr}"
+
+        if result.returncode != 0:
+            return _tool_fail(
+                ErrorCode.TOOL_EXECUTION_ERROR,
+                f"搜索命令异常，退出码 {result.returncode}：{result.stderr}",
+            )
+
+        content = result.stdout
+        truncated = len(content) > 2500
+
+        return _tool_ok(
+            search_dir=str(safe_dir),
+            keyword=keyword,
+            engine=engine,
+            match_found=bool(content.strip()),
+            content=content[:2500] if truncated else content,
+            truncated=truncated,
+        )
+
+    except PermissionError as exc:
+        return _tool_fail(ErrorCode.PERMISSION_DENIED, str(exc))
+    except subprocess.TimeoutExpired:
+        return _tool_fail(ErrorCode.TIMEOUT, "搜索操作超过 15 秒")
+    except (OSError, UnicodeError) as exc:
+        return _tool_fail(ErrorCode.IO_ERROR, str(exc))
+    except ValueError as exc:
+        return _tool_fail(ErrorCode.INVALID_ARGUMENT, str(exc))

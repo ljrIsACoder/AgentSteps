@@ -1,11 +1,12 @@
 """工具层的回归测试：只验证工具契约，不依赖真实 LLM 或 Docker。"""
 
-import pytest
-
+import re
 import shutil
+import pytest
 import subprocess
 from types import SimpleNamespace
 
+from tool_result import ErrorCode
 import tools
 from tools import (
     edit_file,
@@ -31,9 +32,9 @@ def test_read_file_reads_inclusive_line_range(tmp_path):
         }
     )
 
-    assert "second" in result
-    assert "first" not in result
-    assert "third" not in result
+    assert result["success"] is True
+    assert result["data"]["content"] == "second\n"
+    assert result["data"]["total_lines"] == 3
 
 
 def test_read_file_returns_error_for_missing_file(tmp_path):
@@ -41,7 +42,8 @@ def test_read_file_returns_error_for_missing_file(tmp_path):
         {"file_path": str(tmp_path / "missing.txt"), "project_dir": str(tmp_path)}
     )
 
-    assert result.startswith("读取失败：")
+    assert result["success"] is False
+    assert result["error"]["code"] == ErrorCode.FILE_NOT_FOUND
 
 
 def test_write_to_file_creates_file_and_converts_escaped_newlines(tmp_path):
@@ -55,7 +57,7 @@ def test_write_to_file_creates_file_and_converts_escaped_newlines(tmp_path):
         }
     )
 
-    assert result == "写入成功"
+    assert result["success"] is True
     assert target.read_text(encoding="utf-8") == "first\nsecond"
 
 
@@ -72,7 +74,7 @@ def test_edit_file_replaces_one_unique_block(tmp_path):
         }
     )
 
-    assert result.startswith("成功：")
+    assert result["data"]["replace_count"] == 1
     assert target.read_text(encoding="utf-8") == "value = 2\n"
 
 
@@ -90,7 +92,7 @@ def test_edit_file_does_not_modify_file_when_block_is_missing(tmp_path):
         }
     )
 
-    assert result.startswith("错误：未在文件中找到")
+    assert result["error"]["code"] == ErrorCode.TEXT_NOT_FOUND
     assert target.read_text(encoding="utf-8") == original
 
 
@@ -108,7 +110,7 @@ def test_edit_file_does_not_modify_ambiguous_block(tmp_path):
         }
     )
 
-    assert "出现了 2 次" in result
+    assert result["error"]["code"] == ErrorCode.AMBIGUOUS_MATCH
     assert target.read_text(encoding="utf-8") == original
 
 
@@ -120,8 +122,7 @@ def test_search_in_file_fuzzy_matches_case_insensitively(tmp_path):
         {"file_path": str(target), "keywords": ["needle"], "project_dir": str(tmp_path)}
     )
 
-    assert "Needle appears here" in result
-    assert "匹配到" in result
+    assert "Needle appears here" in result["data"]["content"]
 
 
 @pytest.mark.skipif(shutil.which("rg") is None, reason="该用例需要安装 ripgrep")
@@ -137,9 +138,8 @@ def test_search_workspace_finds_keyword_and_line_number(tmp_path):
         }
     )
 
-    assert "important_marker" in result
-    print("result==================", result)
-    assert ":2:" in result
+    assert result["success"] is True
+    assert ":2:" in result["data"]["content"]
 
 
 def test_get_outline_with_treesitter_extracts_python_definitions(tmp_path):
@@ -153,8 +153,8 @@ def test_get_outline_with_treesitter_extracts_python_definitions(tmp_path):
         {"file_path": str(target), "project_dir": str(tmp_path)}
     )
 
-    assert "Sample" in result
-    assert "calculate_total" in result
+    assert "Sample" in result["data"]["content"]
+    assert "calculate_total" in result["data"]["content"]
 
 
 def test_run_terminal_command_builds_docker_command_without_running_docker(
@@ -176,7 +176,7 @@ def test_run_terminal_command_builds_docker_command_without_running_docker(
         {"command": "python -V", "project_dir": str(tmp_path)},
     )
 
-    assert result == "执行成功"
+    assert result["success"] is True
     assert captured["command"][0:2] == ["docker", "run"]
     assert f"{tmp_path.resolve()}:/workspace:rw" in captured["command"]
     assert captured["command"][-1] == "python -V"
@@ -196,4 +196,5 @@ def test_run_terminal_command_reports_timeout(tmp_path, monkeypatch):
         {"command": "sleep 100", "project_dir": str(tmp_path)},
     )
 
-    assert "运行超时" in result
+    assert result["success"] is False
+    assert result["error"]["code"] == ErrorCode.TIMEOUT

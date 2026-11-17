@@ -1,7 +1,8 @@
 """Agent 节点的单元测试：通过 Fake LLM 隔离外部模型调用。"""
 
-from typing import Any
+import json
 import pytest
+from typing import Any
 from types import SimpleNamespace
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -12,6 +13,7 @@ from agent import (
     tool_node,
     worker_node,
 )
+from tool_result import ErrorCode
 
 
 class FakeLLM:
@@ -146,9 +148,13 @@ def test_tool_node_converts_tool_exception_into_tool_result():
     }
 
     result = tool_node(state, config)  # type: ignore[arg-type]
+    message = result["messages"][0]
+    payload = json.loads(message.content)
 
-    assert "执行错误：工具内部异常" in result["messages"][0].content
-    assert result["messages"][0].tool_call_id == "call-2"
+    assert message.status == "error"
+    assert message.tool_call_id == "call-2"
+    assert payload["success"] is False
+    assert payload["error"]["code"] == ErrorCode.TOOL_EXECUTION_ERROR
 
 
 def test_tool_node_requires_tools_map():

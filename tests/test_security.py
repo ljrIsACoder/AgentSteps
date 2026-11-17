@@ -4,6 +4,7 @@ import pytest
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from security import resolve_allowed_project_dir, resolve_project_path
+from tool_result import ErrorCode
 from tools import (
     edit_file,
     get_outline_with_treesitter,
@@ -107,8 +108,8 @@ def test_read_file_tool_rejects_path_outside_project(tmp_path):
 
     result = read_file.invoke({"file_path": str(outside), "project_dir": str(project)})
 
-    assert result.startswith("权限拒绝：")
-    assert "secret" not in result
+    assert result["success"] is False
+    assert result["error"]["code"] == ErrorCode.PERMISSION_DENIED
 
 
 def test_write_to_file_tool_rejects_path_outside_project(tmp_path):
@@ -124,7 +125,8 @@ def test_write_to_file_tool_rejects_path_outside_project(tmp_path):
         }
     )
 
-    assert result.startswith("权限拒绝：")
+    assert result["success"] is False
+    assert result["error"]["code"] == ErrorCode.PERMISSION_DENIED
     assert not outside.exists()
 
 
@@ -142,7 +144,8 @@ def test_search_workspace_tool_rejects_directory_outside_project(tmp_path):
         }
     )
 
-    assert result.startswith("权限拒绝：")
+    assert result["success"] is False
+    assert result["error"]["code"] == ErrorCode.PERMISSION_DENIED
 
 
 def test_edit_file_tool_rejects_path_outside_project(tmp_path):
@@ -161,7 +164,8 @@ def test_edit_file_tool_rejects_path_outside_project(tmp_path):
         }
     )
 
-    assert result.startswith("权限拒绝：")
+    assert result["success"] is False
+    assert result["error"]["code"] == ErrorCode.PERMISSION_DENIED
     assert outside.read_text(encoding="utf-8") == original
 
 
@@ -179,7 +183,8 @@ def test_search_in_file_tool_rejects_path_outside_project(tmp_path):
         }
     )
 
-    assert result.startswith("权限拒绝：")
+    assert result["success"] is False
+    assert result["error"]["code"] == ErrorCode.PERMISSION_DENIED
 
 
 def test_get_outline_tool_rejects_path_outside_project(tmp_path):
@@ -192,7 +197,8 @@ def test_get_outline_tool_rejects_path_outside_project(tmp_path):
         {"file_path": str(outside), "project_dir": str(project)}
     )
 
-    assert result.startswith("权限拒绝：")
+    assert result["success"] is False
+    assert result["error"]["code"] == ErrorCode.PERMISSION_DENIED
 
 
 def test_project_dir_is_hidden_from_model_tool_schema():

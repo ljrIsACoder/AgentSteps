@@ -5,6 +5,7 @@ import subprocess
 from types import SimpleNamespace
 
 
+from tool_result import ErrorCode
 import tools
 from tools import run_terminal_command
 
@@ -30,7 +31,7 @@ def test_docker_command_has_security_limits(tmp_path, monkeypatch, non_root_user
 
     monkeypatch.setattr(tools.subprocess, "run", fake_run)
 
-    assert invoke_terminal(tmp_path) == "执行成功"
+    assert invoke_terminal(tmp_path)["success"] is True
     command, options = calls[0]
 
     assert command[:3] == ["docker", "run", "--rm"]
@@ -59,7 +60,8 @@ def test_rejects_root_user(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tools.subprocess, "run", should_not_run)
 
-    assert "非 root" in invoke_terminal(tmp_path)
+    assert invoke_terminal(tmp_path)["success"] is False
+    assert invoke_terminal(tmp_path)["error"]["code"] == ErrorCode.PERMISSION_DENIED
 
 
 def test_invalid_project_dir_does_not_start_docker(
@@ -70,8 +72,9 @@ def test_invalid_project_dir_does_not_start_docker(
         "run",
         lambda *args, **kwargs: pytest.fail("非法项目目录不能执行 Docker"),
     )
-
-    assert "无效的项目目录" in invoke_terminal(tmp_path / "missing")
+    result = invoke_terminal(tmp_path / "missing")
+    assert result["success"] is False
+    assert result["error"]["code"] == ErrorCode.INVALID_ARGUMENT
 
 
 def test_timeout_forces_container_cleanup(tmp_path, monkeypatch, non_root_user):
@@ -88,7 +91,8 @@ def test_timeout_forces_container_cleanup(tmp_path, monkeypatch, non_root_user):
     result = invoke_terminal(tmp_path, "sleep 100")
     container_name = calls[0][calls[0].index("--name") + 1]
 
-    assert "运行超时" in result
+    assert result["error"]["code"] == ErrorCode.TIMEOUT
+    assert result["data"]["cleanup_confirmed"] is True
     assert calls[1] == ["docker", "rm", "-f", container_name]
 
 
@@ -99,8 +103,9 @@ def test_cleanup_failure_is_reported(tmp_path, monkeypatch, non_root_user):
         return SimpleNamespace(returncode=1, stderr="permission denied", stdout="")
 
     monkeypatch.setattr(tools.subprocess, "run", fake_run)
-
-    assert "容器清理未确认成功" in invoke_terminal(tmp_path, "sleep 100")
+    result = invoke_terminal(tmp_path, "sleep 100")
+    assert result["error"]["code"] == ErrorCode.TIMEOUT
+    assert result["data"]["cleanup_confirmed"] is False
 
 
 def test_nonzero_exit_is_reported(tmp_path, monkeypatch, non_root_user):
@@ -114,5 +119,6 @@ def test_nonzero_exit_is_reported(tmp_path, monkeypatch, non_root_user):
 
     result = invoke_terminal(tmp_path, "exit 2")
 
-    assert "退出码 2" in result
-    assert "command failed" in result
+    assert result["error"]["code"] == ErrorCode.COMMAND_FAILED
+    assert result["data"]["exit_code"] == 2
+    assert result["data"]["stderr"] == "command failed"

@@ -1,7 +1,8 @@
 import os
+import json
 import platform
 from string import Template
-from typing import TypedDict, Annotated
+from typing import TypedDict, Annotated, Any
 
 from langgraph.graph import StateGraph, START, END
 from langchain_core.messages import (
@@ -24,6 +25,7 @@ from tools import (
     search_workspace,
     get_outline_with_treesitter,
 )
+from tool_result import ToolResult, ErrorCode
 from prompt_template import react_system_prompt_template
 
 
@@ -84,6 +86,37 @@ def worker_node(state: AgentState, config: RunnableConfig) -> dict:
     return {"messages": [ai_msg], "step_count": state.get("step_count", 0) + 1}
 
 
+def _to_tool_message(raw: Any, tool_name: str, tool_id: str) -> ToolMessage:
+    """结构化结果使用标准契约；旧版字符串结果维持兼容。"""
+    if isinstance(raw, dict) and raw.get("version") == "v1":
+        result = ToolResult.model_validate(raw)
+        payload = result.model_dump(mode="json")
+        data = payload.get("data")
+
+        if isinstance(data, dict) and isinstance(data.get("content"), str):
+            if len(data["content"]) > 2000:
+                data["content"] = data["content"][:1000] + "\n...[截断]"
+                data["truncated"] = True
+
+        return ToolMessage(
+            content=json.dumps(payload, ensure_ascii=False),
+            tool_call_id=tool_id,
+            name=tool_name,
+            status="success" if result.success else "error",
+        )
+
+    legacy_content = str(raw)
+    if len(legacy_content) > 2000:
+        legacy_content = legacy_content[:1000] + "\n...[截断]"
+
+    return ToolMessage(
+        content=legacy_content,
+        tool_call_id=tool_id,
+        name=tool_name,
+        additional_kwargs={"tool_contract": "legacy"},
+    )
+
+
 def tool_node(state: AgentState, config: RunnableConfig) -> dict:
     """工具执行节点"""
     configurable = config.get("configurable", {})
@@ -103,13 +136,22 @@ def tool_node(state: AgentState, config: RunnableConfig) -> dict:
         tool_name, tool_args, tool_id = tc["name"], tc["args"], tc["id"]
 
         try:
-            trusted_tool_args = {**tool_args, "project_dir": project_dir}
-            raw_obs = str(tools_map[tool_name].invoke(trusted_tool_args, config=config))
-            obs = raw_obs[:1000] + "\n...[截断]" if len(raw_obs) > 2000 else raw_obs
+            if tool_name not in tools_map:
+                result = ToolResult.fail(
+                    ErrorCode.TOOL_NOT_FOUND, f"未知工具：{tool_name}"
+                )
+                raw = result.model_dump(mode="json")
+            else:
+                trusted_tool_args = {**tool_args, "project_dir": project_dir}
+                raw = tools_map[tool_name].invoke(trusted_tool_args, config=config)
+            message = _to_tool_message(raw, tool_name, tool_id)
         except Exception as e:
-            obs = f"执行错误：{str(e)}"
+            failure = ToolResult.fail(ErrorCode.TOOL_EXECUTION_ERROR, str(e))
+            message = _to_tool_message(
+                failure.model_dump(mode="json"), tool_name, tool_id
+            )
 
-        tool_msgs.append(ToolMessage(content=obs, tool_call_id=tool_id, name=tool_name))
+        tool_msgs.append(message)
 
     return {"messages": tool_msgs}
 
