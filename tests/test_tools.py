@@ -1,6 +1,5 @@
 """工具层的回归测试：只验证工具契约，不依赖真实 LLM 或 Docker。"""
 
-import re
 import shutil
 import pytest
 import subprocess

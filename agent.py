@@ -1,8 +1,9 @@
 import os
 import json
+import hashlib
 import platform
 from string import Template
-from typing import TypedDict, Annotated, Any
+from typing import TypedDict, Annotated, Any, NotRequired
 
 from langgraph.graph import StateGraph, START, END
 from langchain_core.messages import (
@@ -26,6 +27,7 @@ from tools import (
     get_outline_with_treesitter,
 )
 from tool_result import ToolResult, ErrorCode
+from recovery_policy import get_recovery_advice
 from prompt_template import react_system_prompt_template
 
 
@@ -35,6 +37,7 @@ class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     step_count: int
     plan: str
+    last_failed_call: NotRequired[str | None]
 
 
 def planner_node(state: AgentState, config: RunnableConfig) -> dict:
@@ -93,6 +96,9 @@ def _to_tool_message(raw: Any, tool_name: str, tool_id: str) -> ToolMessage:
         payload = result.model_dump(mode="json")
         data = payload.get("data")
 
+        if not result.success and result.error is not None:
+            payload["recovery"] = get_recovery_advice(result.error.code)
+
         if isinstance(data, dict) and isinstance(data.get("content"), str):
             if len(data["content"]) > 2000:
                 data["content"] = data["content"][:1000] + "\n...[截断]"
@@ -117,6 +123,18 @@ def _to_tool_message(raw: Any, tool_name: str, tool_id: str) -> ToolMessage:
     )
 
 
+def _tool_call_fingerprint(name: str, args: dict[str, Any]) -> str:
+    """生成稳定指纹，不包含tool_call_id"""
+    serializable = json.dumps(
+        {"name": name, "args": args},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(serializable.encode("utf-8")).hexdigest()
+
+
 def tool_node(state: AgentState, config: RunnableConfig) -> dict:
     """工具执行节点"""
     configurable = config.get("configurable", {})
@@ -125,6 +143,7 @@ def tool_node(state: AgentState, config: RunnableConfig) -> dict:
 
     last_msg = state["messages"][-1]
     tool_msgs = []
+    last_failed_call = state.get("last_failed_call")
 
     if not tools_map:
         raise ValueError("Config 字典中缺少tools_map")
@@ -135,12 +154,19 @@ def tool_node(state: AgentState, config: RunnableConfig) -> dict:
     for tc in getattr(last_msg, "tool_calls", []):
         tool_name, tool_args, tool_id = tc["name"], tc["args"], tc["id"]
 
+        fingerprint = _tool_call_fingerprint(tool_name, tool_args)
+
         try:
-            if tool_name not in tools_map:
-                result = ToolResult.fail(
+            if fingerprint == last_failed_call:
+                raw = ToolResult.fail(
+                    ErrorCode.REPEATED_FAILED_CALL,
+                    "相同工具和参数刚刚执行失败，已阻止重复执行",
+                ).model_dump(mode="json")
+
+            elif tool_name not in tools_map:
+                raw = ToolResult.fail(
                     ErrorCode.TOOL_NOT_FOUND, f"未知工具：{tool_name}"
-                )
-                raw = result.model_dump(mode="json")
+                ).model_dump(mode="json")
             else:
                 trusted_tool_args = {**tool_args, "project_dir": project_dir}
                 raw = tools_map[tool_name].invoke(trusted_tool_args, config=config)
@@ -153,7 +179,12 @@ def tool_node(state: AgentState, config: RunnableConfig) -> dict:
 
         tool_msgs.append(message)
 
-    return {"messages": tool_msgs}
+        if message.status == "error":
+            last_failed_call = fingerprint
+        else:
+            last_failed_call = None
+
+    return {"messages": tool_msgs, "last_failed_call": last_failed_call}
 
 
 def compress_node(state: AgentState, config: RunnableConfig) -> dict:
@@ -177,6 +208,7 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
                     tool_call_id=msg.tool_call_id,
                     name=msg.name,
                     id=msg.id,
+                    status=msg.status,
                 )
             )
 

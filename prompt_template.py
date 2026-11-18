@@ -32,6 +32,19 @@ react_system_prompt_template = """
 5. 修改成功，准备输出最终答案。
 </thought>
 
+
+【工具错误恢复规范】
+1. 当 ToolMessage 的 JSON 中 success=false 时，先读取 error.code 和 recovery。
+2. 优先遵循 recovery.action 与 recovery.hint，调整下一步操作。
+3. FILE_NOT_FOUND：先重新定位文件，不能反复使用错误路径。
+4. TEXT_NOT_FOUND / AMBIGUOUS_MATCH：重新读取代码，再提供准确且唯一的匹配文本。
+5. COMMAND_FAILED：分析退出码、stdout、stderr，再决定是否修改代码或命令。
+6. TIMEOUT：检查执行范围和潜在死循环，不得原样重复超时命令。
+7. PERMISSION_DENIED：停止当前越权操作，不得尝试绕过安全限制。
+8. REPEATED_FAILED_CALL：必须改变操作方案，或向用户报告任务阻塞。
+9. recovery.auto_retry=false 表示不得无条件重放原始工具调用。
+10. 工具返回 status=error 时，不得声称该工具操作已经成功。
+
 ⸻
 
 本次任务可用工具列表 (详细参数见底层 Function Schema)：
