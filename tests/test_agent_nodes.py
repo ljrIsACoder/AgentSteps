@@ -40,7 +40,12 @@ class FakeTool:
 
 
 def test_planner_node_creates_plan_from_first_user_message():
-    llm = FakeLLM(AIMessage(content="- [ ] 分析项目"))
+    llm = FakeLLM(
+        AIMessage(
+            content="- [ ] 分析项目",
+            usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        )
+    )
     state: Any = {
         "messages": [HumanMessage(content="分析当前项目")],
         "plan": "",
@@ -48,11 +53,11 @@ def test_planner_node_creates_plan_from_first_user_message():
 
     result = planner_node(state, {"configurable": {"llm": llm}})
 
-    assert result == {
-        "plan": "- [ ] 分析项目",
-        "llm_call_count": 1,
-    }
-    assert len(llm.calls) == 1
+    assert result["plan"] == "- [ ] 分析项目"
+    assert result["llm_call_count"] == 1
+    assert result["prompt_tokens"] == 10
+    assert result["completion_tokens"] == 5
+    assert result["total_tokens"] == 15
     assert "分析当前项目" in llm.calls[0]["messages"][0].content
 
 

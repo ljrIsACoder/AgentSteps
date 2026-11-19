@@ -23,7 +23,10 @@ class FakeChatModel:
         self.bound_tools = None
 
     def invoke(self, messages, config=None):
-        return AIMessage(content=self.plan)
+        return AIMessage(
+            content=self.plan,
+            usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        )
 
     def bind_tools(self, tools):
         self.bound_tools = tools
@@ -33,7 +36,14 @@ class FakeChatModel:
 def test_graph_runs_planner_and_worker_to_completion(tmp_path):
     llm = FakeChatModel(
         plan="- [ ] 理解用户任务",
-        final_answer=AIMessage(content="任务已完成"),
+        final_answer=AIMessage(
+            content="任务已完成",
+            usage_metadata={
+                "input_tokens": 20,
+                "output_tokens": 10,
+                "total_tokens": 30,
+            },
+        ),
     )
     graph = build_graph(llm=llm, project_dir=str(tmp_path), memory=None)
     initial_state: Any = {
@@ -48,6 +58,9 @@ def test_graph_runs_planner_and_worker_to_completion(tmp_path):
     assert result["plan"] == "- [ ] 理解用户任务"
     assert result["step_count"] == 1
     assert result["llm_call_count"] == 2
+    assert result["prompt_tokens"] == 30
+    assert result["completion_tokens"] == 15
+    assert result["total_tokens"] == 45
     assert result["messages"][-1].content == "任务已完成"
     if llm.bound_tools:
         assert len(llm.bound_tools) == 7

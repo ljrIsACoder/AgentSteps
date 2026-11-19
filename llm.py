@@ -18,4 +18,5 @@ def get_chat_model(
         base_url="https://openrouter.ai/api/v1",
         max_retries=max_retries,
         timeout=60.0,
+        stream_usage=True,
     )
