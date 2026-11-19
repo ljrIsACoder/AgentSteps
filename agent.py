@@ -35,14 +35,17 @@ from prompt_template import react_system_prompt_template
 # 所有的上下文、计数器和执行状态都集中在这里，节点只负责读取和更新这个状态
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
-    step_count: int
     plan: str
     last_failed_call: NotRequired[str | None]
+    termination_reason: NotRequired[str | None]
+    step_count: int  # worker 决策次数
+    tool_call_count: NotRequired[int]  # 工具调用次数
+    llm_call_count: NotRequired[int]  # 模型调用次数
 
 
 def planner_node(state: AgentState, config: RunnableConfig) -> dict:
     """规划节点"""
-    if state.get("plan"):
+    if state.get("plan") or state.get("termination_reason"):
         return {}
 
     configurable = config.get("configurable", {})
@@ -51,12 +54,38 @@ def planner_node(state: AgentState, config: RunnableConfig) -> dict:
     if not llm:
         raise ValueError("Config 字典中缺少 llm 实例，请检查 build_graph 的依赖注入")
 
+    _, _, max_llm_calls = _get_execution_limits(config)
+
+    current_llm_calls = state.get("llm_call_count", 0)
+
+    if current_llm_calls >= max_llm_calls:
+        return {"termination_reason": "llm_call_limit"}
+
     user_input = state["messages"][0].content
     prompt = f"作为架构师，请用 Markdown CheckList 拆解任务。任务：{user_input}"
 
     ai_msg = llm.invoke([HumanMessage(content=prompt)], config=config)
 
-    return {"plan": ai_msg.content}
+    return {"plan": ai_msg.content, "llm_call_count": current_llm_calls + 1}
+
+
+def _get_execution_limits(config: RunnableConfig) -> tuple[int, int, int]:
+    """读取并校验本次运行的执行预算"""
+    configurable = config.get("configurable", {})
+
+    max_steps = int(configurable.get("max_steps", 30))
+    max_tool_calls = int(configurable.get("max_tool_calls", 50))
+    max_llm_calls = int(configurable.get("max_llm_calls", 60))
+
+    if max_steps <= 0:
+        raise ValueError("max_steps 必须大于 0")
+
+    if max_tool_calls <= 0:
+        raise ValueError("max_tool_calls 必须大于 0")
+
+    if max_llm_calls <= 0:
+        raise ValueError("max_llm_calls 必须大于 0")
+    return max_steps, max_tool_calls, max_llm_calls
 
 
 def worker_node(state: AgentState, config: RunnableConfig) -> dict:
@@ -66,11 +95,20 @@ def worker_node(state: AgentState, config: RunnableConfig) -> dict:
     proj_dir = configurable.get("project_dir")
     tools_list = configurable.get("tools_list")
 
+    max_steps, max_tool_calls, max_llm_calls = _get_execution_limits(config)
+
     if not llm_with_tools:
         raise ValueError("Config 字典中缺少llm_with_tools")
 
     if not proj_dir or not tools_list:
         raise ValueError("Config 字典中缺少 project_dir 或者 tools_list 配置")
+
+    current_step = state.get("step_count", 0)
+    current_tool_calls = state.get("tool_call_count", 0)
+    current_llm_calls = state.get("llm_call_count", 0)
+
+    if current_llm_calls >= max_llm_calls:
+        return {"termination_reason": "llm_call_limit"}
 
     sys_prompt = Template(react_system_prompt_template).substitute(
         operating_system=platform.system(),
@@ -86,7 +124,34 @@ def worker_node(state: AgentState, config: RunnableConfig) -> dict:
 
     ai_msg = llm_with_tools.invoke(messages, config=config)
 
-    return {"messages": [ai_msg], "step_count": state.get("step_count", 0) + 1}
+    next_step = current_step + 1
+    next_llm_calls = current_llm_calls + 1
+    requested_tool_calls = len(getattr(ai_msg, "tool_calls", []))
+
+    if requested_tool_calls and next_step >= max_steps:
+        return {
+            "messages": [ai_msg],
+            "step_count": next_step,
+            "tool_call_count": current_tool_calls,
+            "llm_call_count": next_llm_calls,
+            "termination_reason": "step_limit",
+        }
+
+    if current_tool_calls + requested_tool_calls > max_tool_calls:
+        return {
+            "messages": [ai_msg],
+            "step_count": next_step,
+            "tool_call_count": current_tool_calls,
+            "llm_call_count": next_llm_calls,
+            "termination_reason": "tool_call_limit",
+        }
+
+    return {
+        "messages": [ai_msg],
+        "step_count": next_step,
+        "tool_call_count": current_tool_calls + requested_tool_calls,
+        "llm_call_count": next_llm_calls,
+    }
 
 
 def _to_tool_message(raw: Any, tool_name: str, tool_id: str) -> ToolMessage:
@@ -196,6 +261,9 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
     if not llm:
         raise ValueError("Config 字典中缺少 llm 实例，请检查 build_graph 的依赖注入")
 
+    current_llm_calls = state.get("llm_call_count", 0)
+    _, _, max_llm_calls = _get_execution_limits(config)
+
     updates = []
     # ==== 阶段一：工具大文本内容回收 ====
     protext_tail = max(0, len(messages) - 6)
@@ -243,22 +311,46 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
 
     history_text = "".join([f"[{m.type}]: {m.content}\n" for m in history_to_compress])
 
-    ai_msg = llm.invoke([HumanMessage(content=f"提炼核心结论：\n{history_text}")])
+    if current_llm_calls >= max_llm_calls:
+        return {"messages": updates} if updates else {}
+
+    ai_msg = llm.invoke(
+        [HumanMessage(content=f"提炼核心结论：\n{history_text}")], config=config
+    )
 
     delete_msgs = [RemoveMessage(id=m.id) for m in history_to_compress if m.id]
     summary_msg = AIMessage(content=f"📋 历史摘要:\n{ai_msg.content}")
 
-    return {"messages": updates + delete_msgs + [summary_msg]}
+    return {
+        "messages": updates + delete_msgs + [summary_msg],
+        "llm_call_count": current_llm_calls + 1,
+    }
 
 
 def should_continue(state: AgentState) -> str:
+    if state.get("termination_reason"):
+        return END
+
     if getattr(state["messages"][-1], "tool_calls", None):
-        return "tool_node" if state.get("step_count", 0) < 30 else END
+        return "tool_node"
+
     return END
 
 
-def build_graph(llm, project_dir, memory):
+def build_graph(
+    llm, project_dir, memory, *, max_steps=30, max_tool_calls=50, max_llm_calls=60
+):
     """对外暴露的工厂函数，用于组装并返回编译好的可执行图"""
+
+    if max_steps <= 0:
+        raise ValueError("max_steps 必须大于 0")
+
+    if max_tool_calls <= 0:
+        raise ValueError("max_tool_calls 必须大于 0")
+
+    if max_llm_calls <= 0:
+        raise ValueError("max_llm_calls 必须大于 0")
+
     tools_list = [
         read_file,
         write_to_file,
@@ -277,6 +369,9 @@ def build_graph(llm, project_dir, memory):
         "tools_list": tools_list,
         "tools_map": tools_map,
         "project_dir": project_dir,
+        "max_steps": max_steps,
+        "max_tool_calls": max_tool_calls,
+        "max_llm_calls": max_llm_calls,
     }
 
     workflow = StateGraph(AgentState)

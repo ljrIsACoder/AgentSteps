@@ -153,9 +153,22 @@ async def websocket_endpoint(ws: WebSocket):
 
                         state = await app_graph.aget_state(run_config)
                         if not state.next:
-                            final_answer = getattr(
-                                state.values["messages"][-1], "content", "无输出"
-                            )
+                            termination_reason = state.values.get("termination_reason")
+
+                            if termination_reason:
+                                reason_messages = {
+                                    "step_limit": "Agent 执行步骤达到上限",
+                                    "tool_call_limit": "Agent 工具调用达到上限",
+                                    "llm_call_limit": "Agent LLM 调用次数达到上限",
+                                }
+                                final_answer = (
+                                    f"⚠️ Agent 已停止："
+                                    f"{reason_messages.get(termination_reason, termination_reason)}"
+                                )
+                            else:
+                                final_answer = getattr(
+                                    state.values["messages"][-1], "content", "无输出"
+                                )
                             await ws.send_json(
                                 {
                                     "type": "finish",

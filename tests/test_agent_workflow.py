@@ -39,6 +39,7 @@ def test_graph_runs_planner_and_worker_to_completion(tmp_path):
     initial_state: Any = {
         "messages": [HumanMessage(content="请分析当前项目")],
         "step_count": 0,
+        "llm_call_count": 0,
         "plan": "",
     }
 
@@ -46,7 +47,36 @@ def test_graph_runs_planner_and_worker_to_completion(tmp_path):
 
     assert result["plan"] == "- [ ] 理解用户任务"
     assert result["step_count"] == 1
+    assert result["llm_call_count"] == 2
     assert result["messages"][-1].content == "任务已完成"
     if llm.bound_tools:
         assert len(llm.bound_tools) == 7
     assert len(llm.tool_enabled_model.calls) == 1
+
+
+def test_graph_stops_when_planner_uses_last_llm_call(tmp_path):
+    llm = FakeChatModel(
+        plan="- [ ] 理解用户任务",
+        final_answer=AIMessage(content="不应执行"),
+    )
+
+    graph = build_graph(
+        llm=llm,
+        project_dir=str(tmp_path),
+        memory=None,
+        max_llm_calls=1,
+    )
+
+    initial_state: Any = {
+        "messages": [HumanMessage(content="请分析当前项目")],
+        "step_count": 0,
+        "tool_call_count": 0,
+        "llm_call_count": 0,
+        "plan": "",
+    }
+
+    result = graph.invoke(initial_state)
+
+    assert result["llm_call_count"] == 1
+    assert result["termination_reason"] == "llm_call_limit"
+    assert llm.tool_enabled_model.calls == []

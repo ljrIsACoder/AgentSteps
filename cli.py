@@ -38,6 +38,8 @@ async def run_agent(project_dir):
         initial_state: AgentState = {
             "messages": [HumanMessage(content=enhanced_task)],
             "step_count": 0,
+            "tool_call_count": 0,
+            "llm_call_count": 0,
             "plan": "",
         }
 
@@ -101,9 +103,26 @@ async def run_agent(project_dir):
             state = await app_graph.aget_state(run_config)
 
         final_state = await app_graph.aget_state(run_config)
-        final_answer = getattr(final_state.values["messages"][-1], "content", "无输出")
 
-        print(f"\n\n✅ Final Answer：{final_answer}")
+        termination_reason = final_state.values.get("termination_reason")
+
+        if termination_reason:
+            reason_messages = {
+                "step_limit": "Agent 执行步骤达到上限",
+                "tool_call_limit": "Agent 工具调用达到上限",
+                "llm_call_limit": "Agent LLM 调用次数达到上限",
+            }
+            print(
+                f"\n\n⚠️ Agent 已停止："
+                f"{reason_messages.get(termination_reason, termination_reason)}"
+            )
+        else:
+            final_answer = getattr(
+                final_state.values["messages"][-1],
+                "content",
+                "无输出",
+            )
+            print(f"\n\n✅ Final Answer：{final_answer}")
 
 
 @click.command()

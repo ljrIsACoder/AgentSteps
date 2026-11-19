@@ -48,7 +48,10 @@ def test_planner_node_creates_plan_from_first_user_message():
 
     result = planner_node(state, {"configurable": {"llm": llm}})
 
-    assert result == {"plan": "- [ ] 分析项目"}
+    assert result == {
+        "plan": "- [ ] 分析项目",
+        "llm_call_count": 1,
+    }
     assert len(llm.calls) == 1
     assert "分析当前项目" in llm.calls[0]["messages"][0].content
 
@@ -89,6 +92,7 @@ def test_worker_node_builds_system_prompt_and_increments_step_count(tmp_path):
 
     result = worker_node(state, config)
 
+    assert result["llm_call_count"] == 1
     assert result["messages"] == [response]
     assert result["step_count"] == 3
     system_prompt = llm_with_tools.calls[0]["messages"][0].content
@@ -187,7 +191,7 @@ def test_should_continue_ends_without_tool_calls_or_after_step_limit():
                 tool_calls=[{"name": "read_file", "args": {}, "id": "call-1"}],
             )
         ],
-        "step_count": 30,
+        "termination_reason": "step_limit",
     }
 
     assert should_continue(no_tool_state) == "__end__"  # type: ignore[arg-type]
