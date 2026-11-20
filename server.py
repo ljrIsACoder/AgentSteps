@@ -1,4 +1,5 @@
 import os
+import time
 import json
 import uuid
 from dotenv import load_dotenv
@@ -99,10 +100,23 @@ async def websocket_endpoint(ws: WebSocket):
 
                 base_configurable = (app_graph.config or {}).get("configurable", {})
                 merged_configurable = {**base_configurable, "thread_id": thread_id}
-                run_config: RunnableConfig = {"configurable": merged_configurable}
+                run_config: RunnableConfig = {
+                    "configurable": merged_configurable,
+                    "recursion_limit": merged_configurable.get("recursion_limit", 100),
+                }
 
                 current_input = (
-                    {"messages": [HumanMessage(content=task)]} if task else None
+                    {
+                        "messages": [HumanMessage(content=task)],
+                        "execution_deadline": (
+                            time.time()
+                            + float(
+                                merged_configurable.get("max_execution_seconds", 600)
+                            )
+                        ),
+                    }
+                    if task
+                    else None
                 )
 
                 try:
@@ -159,7 +173,7 @@ async def websocket_endpoint(ws: WebSocket):
                                 reason_messages = {
                                     "step_limit": "Agent 执行步骤达到上限",
                                     "tool_call_limit": "Agent 工具调用达到上限",
-                                    "llm_call_limit": "Agent LLM 调用次数达到上限",
+                                    "time_limit": "Agent 执行时间达到上限",
                                 }
                                 final_answer = (
                                     f"⚠️ Agent 已停止："

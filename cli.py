@@ -1,4 +1,5 @@
 import os
+import time
 import uuid
 import click
 import asyncio
@@ -29,6 +30,7 @@ async def run_agent(project_dir):
 
         run_config: RunnableConfig = {
             "configurable": merged_configurable,
+            "recursion_limit": merged_configurable.get("recursion_limit", 100),
             "callbacks": [console_hanlder],
         }
 
@@ -39,8 +41,17 @@ async def run_agent(project_dir):
             "messages": [HumanMessage(content=enhanced_task)],
             "step_count": 0,
             "tool_call_count": 0,
+            "tool_call_request_count": 0,
             "llm_call_count": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "token_usage_missing_count": 0,
             "plan": "",
+            "execution_deadline": (
+                time.time()
+                + float(merged_configurable.get("max_execution_seconds", 600))
+            ),
         }
 
         await app_graph.ainvoke(
@@ -104,13 +115,35 @@ async def run_agent(project_dir):
 
         final_state = await app_graph.aget_state(run_config)
 
-        termination_reason = final_state.values.get("termination_reason")
+        metrics = final_state.values
+
+        # 输出资源统计
+        print("\n📊 本次任务资源统计：")
+
+        print(f"LLM 调用次数：{metrics.get('llm_call_count', 0)}")
+
+        print(f"工具调用请求次数：{metrics.get('tool_call_request_count', 0)}")
+
+        print(f"工具实际执行次数：{metrics.get('tool_call_count', 0)}")
+
+        print(
+            f"Token 使用量："
+            f"输入 {metrics.get('prompt_tokens', 0)} / "
+            f"输出 {metrics.get('completion_tokens', 0)} / "
+            f"合计 {metrics.get('total_tokens', 0)}"
+        )
+
+        missing_count = metrics.get("token_usage_missing_count", 0)
+        if missing_count:
+            print(f"Token 用量缺失次数：{missing_count}")
+
+        termination_reason = metrics.get("termination_reason")
 
         if termination_reason:
             reason_messages = {
                 "step_limit": "Agent 执行步骤达到上限",
                 "tool_call_limit": "Agent 工具调用达到上限",
-                "llm_call_limit": "Agent LLM 调用次数达到上限",
+                "time_limit": "Agent 执行时间达到上限",
             }
             print(
                 f"\n\n⚠️ Agent 已停止："

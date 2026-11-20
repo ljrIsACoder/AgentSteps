@@ -1,3 +1,5 @@
+import time
+from typing import Any
 from types import SimpleNamespace
 
 from langgraph.graph import END
@@ -10,39 +12,67 @@ from agent import (
     planner_node,
     should_continue,
     worker_node,
+    tool_node,
 )
 
 
 class FakeLLM:
     def __init__(self, message):
         self.message = message
-        self.last_messages = None
         self.calls = []
 
     def invoke(self, messages, config=None):
-        self.last_messages = messages
-        self.calls.append({"messages": messages, "config": config})
+        self.calls.append(
+            {
+                "messages": messages,
+                "config": config,
+            }
+        )
         return self.message
+
+
+class FakeTool:
+    def __init__(self, error=None):
+        self.calls = 0
+        self.error = error
+
+    def invoke(self, args, config=None):
+        self.calls += 1
+
+        if self.error:
+            raise self.error
+
+        return "工具执行成功"
 
 
 def make_state(
     step_count=0,
     tool_call_count=0,
+    tool_call_request_count=0,
     llm_call_count=0,
     prompt_tokens=0,
     completion_tokens=0,
     total_tokens=0,
+    execution_deadline=None,
 ) -> AgentState:
-    return {
+
+    state: AgentState = {
         "messages": [HumanMessage(content="测试任务")],
         "step_count": step_count,
         "plan": "",
         "tool_call_count": tool_call_count,
+        "tool_call_request_count": tool_call_request_count,
         "llm_call_count": llm_call_count,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
+        "token_usage_missing_count": 0,
     }
+
+    if execution_deadline is not None:
+        state["execution_deadline"] = execution_deadline
+
+    return state
 
 
 def make_config(
@@ -50,9 +80,9 @@ def make_config(
     llm,
     max_steps=30,
     max_tool_calls=50,
-    max_llm_calls=60,
-    max_total_tokens=10000,
+    max_execution_seconds=600,
 ) -> RunnableConfig:
+
     return {
         "configurable": {
             "llm": llm,
@@ -66,37 +96,45 @@ def make_config(
             ],
             "max_steps": max_steps,
             "max_tool_calls": max_tool_calls,
-            "max_llm_calls": max_llm_calls,
-            "max_total_tokens": max_total_tokens,
+            "max_execution_seconds": max_execution_seconds,
         }
     }
 
 
 def make_ai_message(
-    content="", prompt_tokens=10, completion_tokens=5, tool_calls=None
+    content="",
+    prompt_tokens=10,
+    completion_tokens=5,
+    tool_calls=None,
+    include_usage=True,
 ) -> AIMessage:
-    return AIMessage(
-        content=content,
-        tool_calls=tool_calls or [],
-        usage_metadata={
+
+    kwargs = {
+        "content": content,
+        "tool_calls": tool_calls or [],
+    }
+
+    if include_usage:
+        kwargs["usage_metadata"] = {
             "input_tokens": prompt_tokens,
             "output_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
-        },
-    )
+        }
+
+    return AIMessage(**kwargs)
 
 
-def test_tool_call_budget_increments(tmp_path):
+def test_worker_counts_tool_requests_without_execution(tmp_path):
+
     llm = FakeLLM(
         make_ai_message(
-            content="",
             tool_calls=[
                 {
                     "name": "demo_tool",
                     "args": {},
                     "id": "call-1",
                 }
-            ],
+            ]
         )
     )
 
@@ -106,14 +144,26 @@ def test_tool_call_budget_increments(tmp_path):
     )
 
     assert result["step_count"] == 1
+
+    assert result["tool_call_request_count"] == 1
+
     assert result["tool_call_count"] == 0
+
     assert result["llm_call_count"] == 1
+
     assert "termination_reason" not in result
 
 
-def test_step_budget_stops_tool_call(tmp_path):
-    llm = FakeLLM(
-        make_ai_message(
+def test_tool_node_counts_actual_execution(tmp_path):
+
+    tool = FakeTool()
+
+    state = make_state(
+        tool_call_request_count=1,
+    )
+
+    state["messages"] = [
+        AIMessage(
             content="",
             tool_calls=[
                 {
@@ -122,6 +172,69 @@ def test_step_budget_stops_tool_call(tmp_path):
                     "id": "call-1",
                 }
             ],
+        )
+    ]
+
+    config: Any = {
+        "configurable": {
+            "tools_map": {"demo_tool": tool},
+            "project_dir": str(tmp_path),
+        }
+    }
+
+    result = tool_node(state, config)
+
+    assert tool.calls == 1
+
+    assert result["tool_call_count"] == 1
+
+
+def test_tool_node_counts_failed_execution_attempt(tmp_path):
+
+    tool = FakeTool(error=RuntimeError("工具异常"))
+
+    state = make_state()
+
+    state["messages"] = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "demo_tool",
+                    "args": {},
+                    "id": "call-1",
+                }
+            ],
+        )
+    ]
+
+    config: Any = {
+        "configurable": {
+            "tools_map": {"demo_tool": tool},
+            "project_dir": str(tmp_path),
+        }
+    }
+
+    result = tool_node(state, config)
+
+    assert tool.calls == 1
+
+    assert result["tool_call_count"] == 1
+
+    assert result["messages"][0].status == "error"
+
+
+def test_step_budget_stops_tool_request(tmp_path):
+
+    llm = FakeLLM(
+        make_ai_message(
+            tool_calls=[
+                {
+                    "name": "demo_tool",
+                    "args": {},
+                    "id": "call-1",
+                }
+            ]
         )
     )
 
@@ -135,15 +248,18 @@ def test_step_budget_stops_tool_call(tmp_path):
     )
 
     assert result["step_count"] == 30
+
+    assert result["tool_call_request_count"] == 1
+
     assert result["tool_call_count"] == 0
-    assert result["llm_call_count"] == 1
+
     assert result["termination_reason"] == "step_limit"
 
 
-def test_tool_call_budget_stops_excess_calls(tmp_path):
+def test_tool_call_budget_stops_excess_requests(tmp_path):
+
     llm = FakeLLM(
         make_ai_message(
-            content="",
             tool_calls=[
                 {
                     "name": "demo_tool",
@@ -155,12 +271,12 @@ def test_tool_call_budget_stops_excess_calls(tmp_path):
                     "args": {},
                     "id": "call-2",
                 },
-            ],
+            ]
         )
     )
 
     result = worker_node(
-        make_state(tool_call_count=2),
+        make_state(tool_call_request_count=2),
         make_config(
             tmp_path,
             llm,
@@ -168,13 +284,15 @@ def test_tool_call_budget_stops_excess_calls(tmp_path):
         ),
     )
 
-    assert result["step_count"] == 1
-    assert result["tool_call_count"] == 2
-    assert result["llm_call_count"] == 1
+    assert result["tool_call_request_count"] == 4
+
     assert result["termination_reason"] == "tool_call_limit"
+
+    assert result["tool_call_count"] == 0
 
 
 def test_no_tool_call_can_finish_at_step_limit(tmp_path):
+
     llm = FakeLLM(make_ai_message("任务已经完成"))
 
     result = worker_node(
@@ -187,27 +305,58 @@ def test_no_tool_call_can_finish_at_step_limit(tmp_path):
     )
 
     assert result["step_count"] == 30
-    assert result["llm_call_count"] == 1
+
     assert "termination_reason" not in result
 
 
-def test_worker_stops_when_llm_budget_is_exhausted(tmp_path):
-    llm = FakeLLM(make_ai_message("不应被调用"))
+def test_llm_and_token_metrics_are_not_hard_limits(tmp_path):
 
-    result = worker_node(
-        make_state(llm_call_count=1),
-        make_config(
-            tmp_path,
-            llm,
-            max_llm_calls=1,
-        ),
+    llm = FakeLLM(make_ai_message("继续执行"))
+
+    state = make_state(
+        llm_call_count=100,
+        prompt_tokens=800000,
+        completion_tokens=200000,
+        total_tokens=1000000,
     )
 
-    assert result == {"termination_reason": "llm_call_limit"}
-    assert llm.calls == []
+    result = worker_node(
+        state,
+        make_config(tmp_path, llm),
+    )
+
+    assert result["llm_call_count"] == 101
+
+    assert result["total_tokens"] == 1000015
+
+    assert "termination_reason" not in result
+
+    assert len(llm.calls) == 1
 
 
-def test_planner_counts_llm_calls(tmp_path):
+def test_token_usage_missing_does_not_terminate_worker(tmp_path):
+
+    llm = FakeLLM(
+        make_ai_message(
+            "任务完成",
+            include_usage=False,
+        )
+    )
+
+    result = worker_node(
+        make_state(),
+        make_config(tmp_path, llm),
+    )
+
+    assert result["llm_call_count"] == 1
+
+    assert result["token_usage_missing_count"] == 1
+
+    assert "termination_reason" not in result
+
+
+def test_planner_counts_llm_calls_and_tokens(tmp_path):
+
     llm = FakeLLM(make_ai_message("- [ ] 分析项目"))
 
     result = planner_node(
@@ -216,30 +365,24 @@ def test_planner_counts_llm_calls(tmp_path):
     )
 
     assert result["plan"] == "- [ ] 分析项目"
+
     assert result["llm_call_count"] == 1
-    assert len(llm.calls) == 1
 
+    assert result["prompt_tokens"] == 10
 
-def test_planner_stops_when_llm_budget_is_exhausted(tmp_path):
-    llm = FakeLLM(make_ai_message("不应被调用"))
+    assert result["completion_tokens"] == 5
 
-    result = planner_node(
-        make_state(llm_call_count=1),
-        make_config(
-            tmp_path,
-            llm,
-            max_llm_calls=1,
-        ),
-    )
+    assert result["total_tokens"] == 15
 
-    assert result == {"termination_reason": "llm_call_limit"}
-    assert llm.calls == []
+    assert "execution_deadline" in result
 
 
 def test_compress_node_counts_summary_llm_call(tmp_path):
+
     llm = FakeLLM(make_ai_message("历史摘要"))
 
     state = make_state()
+
     state["messages"] = [
         HumanMessage(content="任务"),
         *[AIMessage(content=f"历史消息 {index}") for index in range(11)],
@@ -251,16 +394,27 @@ def test_compress_node_counts_summary_llm_call(tmp_path):
     )
 
     assert result["llm_call_count"] == 1
-    assert len(llm.calls) == 1
+
     assert result["prompt_tokens"] == 10
+
     assert result["completion_tokens"] == 5
+
     assert result["total_tokens"] == 15
 
+    assert len(llm.calls) == 1
 
-def test_compress_node_skips_summary_when_budget_is_exhausted(tmp_path):
-    llm = FakeLLM(make_ai_message("不应被调用"))
 
-    state = make_state(llm_call_count=1)
+def test_compress_node_continues_when_token_usage_is_missing(tmp_path):
+
+    llm = FakeLLM(
+        make_ai_message(
+            "历史摘要",
+            include_usage=False,
+        )
+    )
+
+    state = make_state()
+
     state["messages"] = [
         HumanMessage(content="任务"),
         *[AIMessage(content=f"历史消息 {index}") for index in range(11)],
@@ -268,75 +422,116 @@ def test_compress_node_skips_summary_when_budget_is_exhausted(tmp_path):
 
     result = compress_node(
         state,
-        make_config(
-            tmp_path,
-            llm,
-            max_llm_calls=1,
-        ),
+        make_config(tmp_path, llm),
     )
 
-    assert result == {}
-    assert llm.calls == []
+    assert result["llm_call_count"] == 1
+
+    assert result["token_usage_missing_count"] == 1
+
+    assert "termination_reason" not in result
 
 
-def test_should_continue_stops_after_budget_termination():
+def test_should_continue_stops_after_termination():
+
     state = make_state()
-    state["termination_reason"] = "llm_call_limit"
+
+    state["termination_reason"] = "time_limit"
 
     assert should_continue(state) == END
 
 
-def test_worker_records_token_usage(tmp_path):
-    llm = FakeLLM(
-        make_ai_message("任务已经完成", prompt_tokens=100, completion_tokens=50)
-    )
+def test_planner_stops_when_execution_deadline_is_exceeded(tmp_path):
 
-    result = worker_node(make_state(), make_config(tmp_path, llm))
-
-    assert result["prompt_tokens"] == 100
-    assert result["completion_tokens"] == 50
-    assert result["total_tokens"] == 150
-    assert result["llm_call_count"] == 1
-
-
-def test_worker_stops_when_token_budget_is_exhausted(tmp_path):
     llm = FakeLLM(make_ai_message("不应该被调用"))
 
     state = make_state(
-        prompt_tokens=800,
-        completion_tokens=200,
-        total_tokens=1000,
+        execution_deadline=time.time() - 1,
     )
 
-    result = worker_node(state, make_config(tmp_path, llm, max_total_tokens=1000))
+    result = planner_node(
+        state,
+        make_config(tmp_path, llm),
+    )
 
-    assert result == {"termination_reason": "token_limit"}
+    assert result["termination_reason"] == "time_limit"
+
     assert llm.calls == []
 
 
-def test_worker_stops_tool_calls_when_response_exceeds_token_budget(tmp_path):
-    llm = FakeLLM(
-        make_ai_message(
-            content="",
-            prompt_tokens=80,
-            completion_tokens=30,
-            tool_calls=[{"name": "demo_tool", "args": {}, "id": "call-1"}],
-        )
+def test_worker_stops_when_execution_deadline_is_exceeded(tmp_path):
+
+    llm = FakeLLM(make_ai_message("不应该被调用"))
+
+    state = make_state(
+        execution_deadline=time.time() - 1,
     )
 
-    state = make_state(prompt_tokens=60, completion_tokens=30, total_tokens=90)
+    result = worker_node(
+        state,
+        make_config(tmp_path, llm),
+    )
 
-    result = worker_node(state, make_config(tmp_path, llm, max_total_tokens=100))
+    assert result["termination_reason"] == "time_limit"
 
-    assert result["total_tokens"] == 200
-    assert result["termination_reason"] == "token_limit"
+    assert llm.calls == []
+
+
+def test_tool_stops_when_execution_deadline_is_exceeded(tmp_path):
+
+    tool = FakeTool()
+
+    state = make_state(
+        execution_deadline=time.time() - 1,
+    )
+
+    state["messages"] = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "demo_tool",
+                    "args": {},
+                    "id": "call-1",
+                }
+            ],
+        )
+    ]
+
+    config: Any = {
+        "configurable": {
+            "tools_map": {"demo_tool": tool},
+            "project_dir": str(tmp_path),
+        }
+    }
+
+    result = tool_node(state, config)
+
+    assert result["termination_reason"] == "time_limit"
+
+    assert tool.calls == 0
+
     assert result["tool_call_count"] == 0
 
 
-def test_planner_stops_when_token_usage_is_missing(tmp_path):
-    llm = FakeLLM(AIMessage(content="分析计划"))
+def test_compress_stops_when_execution_deadline_is_exceeded(tmp_path):
 
-    result = planner_node(make_state(), make_config(tmp_path, llm))
+    llm = FakeLLM(make_ai_message("不应该被调用"))
 
-    assert result["termination_reason"] == "token_usage_unavailable"
-    assert result["llm_call_count"] == 1
+    state = make_state(
+        execution_deadline=time.time() - 1,
+    )
+
+    state["messages"] = [
+        HumanMessage(content="任务"),
+        *[AIMessage(content=f"历史消息 {index}") for index in range(11)],
+    ]
+
+    result = compress_node(
+        state,
+        make_config(tmp_path, llm),
+    )
+
+    assert result["termination_reason"] == "time_limit"
+
+    assert llm.calls == []

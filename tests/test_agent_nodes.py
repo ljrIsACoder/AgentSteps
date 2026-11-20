@@ -104,6 +104,8 @@ def test_worker_node_builds_system_prompt_and_increments_step_count(tmp_path):
     assert str(tmp_path) in system_prompt
     assert "read_file: 读取文件" in system_prompt
     assert "读取入口文件" in system_prompt
+    assert result["token_usage_missing_count"] == 1
+    assert "termination_reason" not in result
 
 
 def test_worker_node_requires_tool_enabled_model():
@@ -143,6 +145,7 @@ def test_tool_node_executes_requested_tool_and_returns_tool_message():
     assert isinstance(result["messages"][0], ToolMessage)
     assert result["messages"][0].content == "文件内容"
     assert result["messages"][0].tool_call_id == "call-1"
+    assert result["tool_call_count"] == 1
 
 
 def test_tool_node_converts_tool_exception_into_tool_result():
@@ -164,6 +167,7 @@ def test_tool_node_converts_tool_exception_into_tool_result():
     assert message.tool_call_id == "call-2"
     assert payload["success"] is False
     assert payload["error"]["code"] == ErrorCode.TOOL_EXECUTION_ERROR
+    assert result["tool_call_count"] == 1
 
 
 def test_tool_node_requires_tools_map():

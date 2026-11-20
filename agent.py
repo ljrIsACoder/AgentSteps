@@ -1,4 +1,5 @@
 import os
+import time
 import json
 import hashlib
 import platform
@@ -36,12 +37,14 @@ from prompt_template import react_system_prompt_template
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     plan: str
+    step_count: int
     last_failed_call: NotRequired[str | None]
     termination_reason: NotRequired[str | None]
 
     # 调用次数统计
-    step_count: int  # worker 决策次数
-    tool_call_count: NotRequired[int]  # 工具调用次数
+    tool_call_count: NotRequired[int]  # 工具实际执行次数
+    tool_call_request_count: NotRequired[int]  # 模型发起的工具调用请求次数
+
     llm_call_count: NotRequired[int]  # 模型调用次数
 
     # Token 使用量统计
@@ -49,28 +52,26 @@ class AgentState(TypedDict):
     completion_tokens: NotRequired[int]
     total_tokens: NotRequired[int]
 
+    token_usage_missing_count: NotRequired[int]  # 无法获取Token用量的调用次数
+
+    execution_deadline: NotRequired[float]
+
 
 def planner_node(state: AgentState, config: RunnableConfig) -> dict:
     """规划节点"""
     if state.get("plan") or state.get("termination_reason"):
         return {}
 
+    deadline = _get_execution_deadline(state, config)
+
+    if time.time() >= deadline:
+        return {"execution_deadline": deadline, "termination_reason": "time_limit"}
+
     configurable = config.get("configurable", {})
     llm = configurable.get("llm")
 
     if not llm:
         raise ValueError("Config 字典中缺少 llm 实例，请检查 build_graph 的依赖注入")
-
-    _, _, max_llm_calls, max_total_tokens = _get_execution_limits(config)
-
-    current_llm_calls = state.get("llm_call_count", 0)
-    current_total_token = state.get("total", 0)
-
-    if current_llm_calls >= max_llm_calls:
-        return {"termination_reason": "llm_call_limit"}
-
-    if current_total_token >= max_total_tokens:
-        return {"termination_reason": "token_limit"}
 
     user_input = state["messages"][0].content
     prompt = f"作为架构师，请用 Markdown CheckList 拆解任务。任务：{user_input}"
@@ -79,25 +80,38 @@ def planner_node(state: AgentState, config: RunnableConfig) -> dict:
 
     usage_updates = _record_token_usage(state, ai_msg)
 
-    result = {"plan": ai_msg.content, **usage_updates}
+    result = {"plan": ai_msg.content, "execution_deadline": deadline, **usage_updates}
 
-    if result.get("termination_reason"):
+    if time.time() >= deadline:
+        result["termination_reason"] = "time_limit"
         return result
-
-    if result["total_tokens"] >= max_total_tokens:
-        result["termination_reason"] = "token_limit"
 
     return result
 
 
-def _get_execution_limits(config: RunnableConfig) -> tuple[int, int, int, int]:
+def _get_execution_deadline(state: AgentState, config: RunnableConfig) -> float:
+    """获取任务截止时间，兼容尚未初始化 deadline 的旧 State"""
+
+    deadline = state.get("execution_deadline")
+
+    if deadline is not None:
+        return float(deadline)
+
+    configurable = config.get("configurable", {})
+    max_execution_seconds = float(configurable.get("max_execution_seconds", 600))
+
+    if max_execution_seconds <= 0:
+        raise ValueError("Max_execution_seconds 必须大于 0")
+
+    return time.time() + max_execution_seconds
+
+
+def _get_execution_limits(config: RunnableConfig) -> tuple[int, int]:
     """读取并校验本次运行的执行预算"""
     configurable = config.get("configurable", {})
 
     max_steps = int(configurable.get("max_steps", 30))
     max_tool_calls = int(configurable.get("max_tool_calls", 50))
-    max_llm_calls = int(configurable.get("max_llm_calls", 60))
-    max_total_tokens = int(configurable.get("max_total_tokens", 60))
 
     if max_steps <= 0:
         raise ValueError("max_steps 必须大于 0")
@@ -105,13 +119,7 @@ def _get_execution_limits(config: RunnableConfig) -> tuple[int, int, int, int]:
     if max_tool_calls <= 0:
         raise ValueError("max_tool_calls 必须大于 0")
 
-    if max_llm_calls <= 0:
-        raise ValueError("max_llm_calls 必须大于 0")
-
-    if max_total_tokens <= 0:
-        raise ValueError("max_total_tokens 必须大于 0")
-
-    return max_steps, max_tool_calls, max_llm_calls, max_total_tokens
+    return max_steps, max_tool_calls
 
 
 def _extract_token_usage(ai_msg: AIMessage) -> tuple[int, int, int] | None:
@@ -166,7 +174,9 @@ def _record_token_usage(state: AgentState, ai_msg: AIMessage) -> dict[str, Any]:
     usage = _extract_token_usage(ai_msg)
 
     if usage is None:
-        updates["termination_reason"] = "token_usage_unavailable"
+        updates["token_usage_missing_count"] = (
+            state.get("token_usage_missing_count", 0) + 1
+        )
         return updates
 
     prompt_tokens, completion_tokens, total_tokens = usage
@@ -187,14 +197,17 @@ def worker_node(state: AgentState, config: RunnableConfig) -> dict:
     if state.get("termination_reason"):
         return {}
 
+    deadline = _get_execution_deadline(state, config)
+
+    if time.time() >= deadline:
+        return {"execution_deadline": deadline, "termination_reason": "time_limit"}
+
     configurable = config.get("configurable", {})
     llm_with_tools = configurable.get("llm_with_tools")
     proj_dir = configurable.get("project_dir")
     tools_list = configurable.get("tools_list")
 
-    max_steps, max_tool_calls, max_llm_calls, max_total_tokens = _get_execution_limits(
-        config
-    )
+    max_steps, max_tool_calls = _get_execution_limits(config)
 
     if not llm_with_tools:
         raise ValueError("Config 字典中缺少llm_with_tools")
@@ -204,14 +217,7 @@ def worker_node(state: AgentState, config: RunnableConfig) -> dict:
 
     current_step = state.get("step_count", 0)
     current_tool_calls = state.get("tool_call_count", 0)
-    current_llm_calls = state.get("llm_call_count", 0)
-    current_total_tokens = state.get("total_tokens", 0)
-
-    if current_llm_calls >= max_llm_calls:
-        return {"termination_reason": "llm_call_limit"}
-
-    if current_total_tokens >= max_total_tokens:
-        return {"termination_reason": "token_limit"}
+    current_tool_requests = state.get("tool_call_request_count", 0)
 
     sys_prompt = Template(react_system_prompt_template).substitute(
         operating_system=platform.system(),
@@ -230,28 +236,28 @@ def worker_node(state: AgentState, config: RunnableConfig) -> dict:
     usage_updates = _record_token_usage(state, ai_msg)
 
     next_step = current_step + 1
-    # next_llm_calls = current_llm_calls + 1
     requested_tool_calls = len(getattr(ai_msg, "tool_calls", []))
+
+    next_tool_requests = current_tool_requests + requested_tool_calls
 
     result = {
         "messages": [ai_msg],
         "step_count": next_step,
         "tool_call_count": current_tool_calls,
+        "tool_call_request_count": next_tool_requests,
+        "execution_deadline": deadline,
         **usage_updates,
     }
 
-    if result.get("termination_reason"):
-        return result
-
-    if requested_tool_calls and result["total_tokens"] >= max_total_tokens:
-        result["termination_reason"] = "token_limit"
+    if time.time() >= deadline:
+        result["termination_reason"] = "time_limit"
         return result
 
     if requested_tool_calls and next_step >= max_steps:
         result["termination_reason"] = "step_limit"
         return result
 
-    if current_tool_calls + requested_tool_calls > max_tool_calls:
+    if next_tool_requests > max_tool_calls:
         result["termination_reason"] = "tool_call_limit"
         return result
 
@@ -306,6 +312,11 @@ def _tool_call_fingerprint(name: str, args: dict[str, Any]) -> str:
 
 def tool_node(state: AgentState, config: RunnableConfig) -> dict:
     """工具执行节点"""
+    if state.get("termination_reason"):
+        return {}
+
+    deadline = _get_execution_deadline(state, config)
+
     configurable = config.get("configurable", {})
     tools_map = configurable.get("tools_map")
     project_dir = configurable.get("project_dir")
@@ -313,6 +324,9 @@ def tool_node(state: AgentState, config: RunnableConfig) -> dict:
     last_msg = state["messages"][-1]
     tool_msgs = []
     last_failed_call = state.get("last_failed_call")
+    current_tool_calls = state.get("tool_call_count", 0)
+
+    termination_reason = None
 
     if not tools_map:
         raise ValueError("Config 字典中缺少tools_map")
@@ -325,18 +339,30 @@ def tool_node(state: AgentState, config: RunnableConfig) -> dict:
 
         fingerprint = _tool_call_fingerprint(tool_name, tool_args)
 
+        if time.time() >= deadline:
+            tool_msgs.append(
+                ToolMessage(
+                    content="Agent 执行时间预算已耗尽，工具未执行。",
+                    tool_call_id=tool_id,
+                    name=tool_name,
+                    status="error",
+                )
+            )
+            termination_reason = "time_limit"
+            continue
+
         try:
             if fingerprint == last_failed_call:
                 raw = ToolResult.fail(
                     ErrorCode.REPEATED_FAILED_CALL,
                     "相同工具和参数刚刚执行失败，已阻止重复执行",
                 ).model_dump(mode="json")
-
             elif tool_name not in tools_map:
                 raw = ToolResult.fail(
                     ErrorCode.TOOL_NOT_FOUND, f"未知工具：{tool_name}"
                 ).model_dump(mode="json")
             else:
+                current_tool_calls += 1
                 trusted_tool_args = {**tool_args, "project_dir": project_dir}
                 raw = tools_map[tool_name].invoke(trusted_tool_args, config=config)
             message = _to_tool_message(raw, tool_name, tool_id)
@@ -353,22 +379,37 @@ def tool_node(state: AgentState, config: RunnableConfig) -> dict:
         else:
             last_failed_call = None
 
-    return {"messages": tool_msgs, "last_failed_call": last_failed_call}
+        if time.time() >= deadline:
+            termination_reason = "time_limit"
+
+    result = {
+        "messages": tool_msgs,
+        "last_failed_call": last_failed_call,
+        "tool_call_count": current_tool_calls,
+        "execution_deadline": deadline,
+    }
+
+    if termination_reason or time.time() >= deadline:
+        result["termination_reason"] = "time_limit"
+
+    return result
 
 
 def compress_node(state: AgentState, config: RunnableConfig) -> dict:
     """记忆压缩节点： 结合工具内容回收与语义安全切片"""
+    if state.get("termination_reason"):
+        return {}
+
+    deadline = _get_execution_deadline(state, config)
+    if time.time() >= deadline:
+        return {"execution_deadline": deadline, "termination_reason": "time_limit"}
+
     messages = state["messages"]
     configurable = config.get("configurable", {})
     llm = configurable.get("llm")
 
     if not llm:
         raise ValueError("Config 字典中缺少 llm 实例，请检查 build_graph 的依赖注入")
-
-    current_llm_calls = state.get("llm_call_count", 0)
-    current_total_tokens = state.get("total_tokens", 0)
-
-    _, _, max_llm_calls, max_total_tokens = _get_execution_limits(config)
 
     updates = []
     # ==== 阶段一：工具大文本内容回收 ====
@@ -387,7 +428,12 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
             )
 
     if len(messages) < 12:
-        return {"messages": updates} if updates else {}
+        result: Any = {"execution_deadline": deadline}
+
+        if updates:
+            result["messages"] = updates
+
+        return result
 
     # ==== 阶段二：历史记录截断与总结 ====
     split_index = len(messages) - 8
@@ -409,23 +455,33 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
         break
 
     if split_index <= 1:
-        return {"messages": updates} if updates else {}
+        result: Any = {"execution_deadline": deadline}
+
+        if updates:
+            result["messages"] = updates
+
+        return result
 
     history_to_compress = messages[1:split_index]
     if not history_to_compress:
-        return {"messages": updates} if updates else {}
+        result: Any = {"execution_deadline": deadline}
+
+        if updates:
+            result["messages"] = updates
+
+        return result
 
     history_text = "".join([f"[{m.type}]: {m.content}\n" for m in history_to_compress])
 
-    if current_total_tokens >= max_total_tokens:
-        return (
-            {"messages": updates, "termination_reason": "token_limit"}
-            if updates
-            else {"termination_reason": "token_limit"}
-        )
+    if time.time() >= deadline:
+        result = {
+            "execution_deadline": deadline,
+            "termination_reason": "time_limit",
+        }
+        if updates:
+            result["messages"] = updates
 
-    if current_llm_calls >= max_llm_calls:
-        return {"messages": updates} if updates else {}
+        return result
 
     ai_msg = llm.invoke(
         [HumanMessage(content=f"提炼核心结论：\n{history_text}")], config=config
@@ -436,13 +492,14 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
     delete_msgs = [RemoveMessage(id=m.id) for m in history_to_compress if m.id]
     summary_msg = AIMessage(content=f"📋 历史摘要:\n{ai_msg.content}")
 
-    result = {"messages": updates + delete_msgs + [summary_msg], **usage_updates}
+    result = {
+        "messages": updates + delete_msgs + [summary_msg],
+        "execution_deadline": deadline,
+        **usage_updates,
+    }
 
-    if result.get("termination_reason"):
-        return result
-
-    if result["total_tokens"] >= max_total_tokens:
-        result["termination_reason"] = "token_limit"
+    if time.time() >= deadline:
+        result["termination_reason"] = "time_limit"
 
     return result
 
@@ -464,8 +521,7 @@ def build_graph(
     *,
     max_steps=30,
     max_tool_calls=50,
-    max_llm_calls=60,
-    max_total_tokens=1000000,
+    max_execution_seconds=600,
 ):
     """对外暴露的工厂函数，用于组装并返回编译好的可执行图"""
 
@@ -475,11 +531,8 @@ def build_graph(
     if max_tool_calls <= 0:
         raise ValueError("max_tool_calls 必须大于 0")
 
-    if max_llm_calls <= 0:
-        raise ValueError("max_llm_calls 必须大于 0")
-
-    if max_total_tokens <= 0:
-        raise ValueError("max_total_tokens 必须大于 0")
+    if max_execution_seconds <= 0:
+        raise ValueError("max_execution_seconds 必须大于 0")
 
     tools_list = [
         read_file,
@@ -501,8 +554,7 @@ def build_graph(
         "project_dir": project_dir,
         "max_steps": max_steps,
         "max_tool_calls": max_tool_calls,
-        "max_llm_calls": max_llm_calls,
-        "max_total_tokens": max_total_tokens,
+        "max_execution_seconds": max_execution_seconds,
     }
 
     workflow = StateGraph(AgentState)
@@ -520,6 +572,11 @@ def build_graph(
     workflow.add_edge("tool_node", "compress_node")
     workflow.add_edge("compress_node", "worker_node")
 
+    # 每轮 Agent 决策最多涉及：
+    # worker_node -> tool_node -> compress_node
+    # 额外预留规划节点和结束缓冲
+    recursion_limit = max_steps * 3 + 10
+
     return workflow.compile(
         checkpointer=memory, interrupt_before=["tool_node"]
-    ).with_config(configurable=configurable)
+    ).with_config({"configurable": configurable, "recursion_limit": recursion_limit})
