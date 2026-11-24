@@ -1,25 +1,50 @@
 import time
-from typing import Any
 from types import SimpleNamespace
+from typing import Any
 
-from langgraph.graph import END
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.graph import END
 from langgraph.graph.state import RunnableConfig
 
 from agent import (
+    AgentPlan,
+    PlanStep,
     AgentState,
     compress_node,
     planner_node,
     should_continue,
-    worker_node,
     tool_node,
+    worker_node,
 )
 
 
+class FakeStructuredLLM:
+    def __init__(self, parent):
+        self.parent = parent
+
+    def invoke(self, messages, config=None):
+        self.parent.structured_calls.append({"messages": messages, "config": config})
+
+        return {
+            "raw": self.parent.response,
+            "parsed": self.parent.parsed,
+            "parsing_error": self.parent.parsing_error,
+        }
+
+
 class FakeLLM:
-    def __init__(self, message):
-        self.message = message
+    def __init__(self, response, parsed=None, parsing_error=None):
+        self.response = response
+        self.parsed = parsed
+        self.parsing_error = parsing_error
+
         self.calls = []
+        self.structured_calls = []
+
+    def with_structured_output(self, schema, **kwargs):
+        self.structured_output_options = {"schema": schema, **kwargs}
+
+        return FakeStructuredLLM(self)
 
     def invoke(self, messages, config=None):
         self.calls.append(
@@ -28,7 +53,7 @@ class FakeLLM:
                 "config": config,
             }
         )
-        return self.message
+        return self.response
 
 
 class FakeTool:
@@ -59,7 +84,7 @@ def make_state(
     state: AgentState = {
         "messages": [HumanMessage(content="测试任务")],
         "step_count": step_count,
-        "plan": "",
+        "plan": {},
         "tool_call_count": tool_call_count,
         "tool_call_request_count": tool_call_request_count,
         "llm_call_count": llm_call_count,
@@ -357,14 +382,29 @@ def test_token_usage_missing_does_not_terminate_worker(tmp_path):
 
 def test_planner_counts_llm_calls_and_tokens(tmp_path):
 
-    llm = FakeLLM(make_ai_message("- [ ] 分析项目"))
+    llm = FakeLLM(
+        response=make_ai_message("- [ ] 分析项目"),
+        parsed=AgentPlan(
+            goal="分析项目",
+            steps=[
+                PlanStep(description="分析项目结构"),
+                PlanStep(description="检查核心代码"),
+            ],
+        ),
+    )
 
     result = planner_node(
         make_state(),
         make_config(tmp_path, llm),
     )
 
-    assert result["plan"] == "- [ ] 分析项目"
+    assert result["plan"] == {
+        "goal": "分析项目",
+        "steps": [
+            {"id": "step-1", "description": "分析项目结构"},
+            {"id": "step-2", "description": "检查核心代码"},
+        ],
+    }
 
     assert result["llm_call_count"] == 1
 

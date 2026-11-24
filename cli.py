@@ -30,7 +30,6 @@ async def run_agent(project_dir):
 
         run_config: RunnableConfig = {
             "configurable": merged_configurable,
-            "recursion_limit": merged_configurable.get("recursion_limit", 100),
             "callbacks": [console_hanlder],
         }
 
@@ -47,7 +46,7 @@ async def run_agent(project_dir):
             "completion_tokens": 0,
             "total_tokens": 0,
             "token_usage_missing_count": 0,
-            "plan": "",
+            "plan": {},
             "execution_deadline": (
                 time.time()
                 + float(merged_configurable.get("max_execution_seconds", 600))
@@ -144,7 +143,12 @@ async def run_agent(project_dir):
                 "step_limit": "Agent 执行步骤达到上限",
                 "tool_call_limit": "Agent 工具调用达到上限",
                 "time_limit": "Agent 执行时间达到上限",
+                "planning_error": "Planner 结构化计划生成失败",
             }
+
+            if termination_reason == "planning_error":
+                print(f"规划错误详情：{metrics.get('planning_error', '未知错误')}")
+
             print(
                 f"\n\n⚠️ Agent 已停止："
                 f"{reason_messages.get(termination_reason, termination_reason)}"

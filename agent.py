@@ -4,9 +4,9 @@ import json
 import hashlib
 import platform
 from string import Template
+from pydantic import BaseModel, Field
 from typing import TypedDict, Annotated, Any, NotRequired
 
-from langgraph.graph import StateGraph, START, END
 from langchain_core.messages import (
     BaseMessage,
     AIMessage,
@@ -16,6 +16,7 @@ from langchain_core.messages import (
     RemoveMessage,
 )
 from langgraph.graph.message import add_messages
+from langgraph.graph import StateGraph, START, END
 from langchain_core.runnables import RunnableConfig
 
 from tools import (
@@ -36,7 +37,6 @@ from prompt_template import react_system_prompt_template
 # 所有的上下文、计数器和执行状态都集中在这里，节点只负责读取和更新这个状态
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
-    plan: str
     step_count: int
     last_failed_call: NotRequired[str | None]
     termination_reason: NotRequired[str | None]
@@ -56,10 +56,30 @@ class AgentState(TypedDict):
 
     execution_deadline: NotRequired[float]
 
+    plan: dict[str, Any]
+    planning_error: NotRequired[str]
+
+
+class PlanStep(BaseModel):
+    """单个计划步骤"""
+
+    description: str = Field(min_length=1, description="当前子任务的具体描述")
+
+
+class AgentPlan(BaseModel):
+    """planner的结构化输出"""
+
+    goal: str = Field(min_length=1, description="本次任务的总体目标")
+    steps: list[PlanStep] = Field(min_length=1, description="按照执行顺序排列的子任务")
+
 
 def planner_node(state: AgentState, config: RunnableConfig) -> dict:
     """规划节点"""
-    if state.get("plan") or state.get("termination_reason"):
+    existing_plan = state.get("plan")
+
+    if (isinstance(existing_plan, dict) and existing_plan) or state.get(
+        "termination_reason"
+    ):
         return {}
 
     deadline = _get_execution_deadline(state, config)
@@ -74,13 +94,61 @@ def planner_node(state: AgentState, config: RunnableConfig) -> dict:
         raise ValueError("Config 字典中缺少 llm 实例，请检查 build_graph 的依赖注入")
 
     user_input = state["messages"][0].content
-    prompt = f"作为架构师，请用 Markdown CheckList 拆解任务。任务：{user_input}"
+    prompt = (
+        "作为任务规划器，请分析用户目标，并将其拆解为清晰、可执行、按顺序排列的子任务。"
+        "每个步骤只描述一个可执行的子任务；不要输出 Markdown 或额外解释。"
+        f"\n用户任务：{user_input}"
+    )
 
-    ai_msg = llm.invoke([HumanMessage(content=prompt)], config=config)
+    structured_llm = llm.with_structured_output(
+        AgentPlan, method="function_calling", include_raw=True
+    )
 
-    usage_updates = _record_token_usage(state, ai_msg)
+    structured_result = structured_llm.invoke(
+        [HumanMessage(content=prompt)], config=config
+    )
 
-    result = {"plan": ai_msg.content, "execution_deadline": deadline, **usage_updates}
+    raw_msg = structured_result.get("raw")
+    parsed_plan = structured_result.get("parsed")
+    parsing_error = structured_result.get("parsing_error")
+
+    if isinstance(raw_msg, AIMessage):
+        usage_updates = _record_token_usage(state, raw_msg)
+    else:
+        usage_updates = {
+            "llm_call_count": state.get("llm_call_count", 0) + 1,
+            "token_usage_missing_count": state.get("token_usage_missing_count", 0) + 1,
+        }
+
+    try:
+        if parsing_error is not None:
+            raise ValueError(f"结构化输出解析失败：{parsing_error}")
+
+        if parsed_plan is None:
+            raise ValueError("模型没有返回有效的结构化计划")
+
+        validated_plan = (
+            parsed_plan
+            if isinstance(parsed_plan, AgentPlan)
+            else AgentPlan.model_validate(parsed_plan)
+        )
+
+    except Exception as e:
+        return {
+            "execution_deadline": deadline,
+            "termination_reason": "planning_error",
+            "planning_error": str(e),
+            **usage_updates,
+        }
+
+    plan_data = validated_plan.model_dump(mode="json")
+
+    plan_data["steps"] = [
+        {"id": f"step-{index}", **step}
+        for index, step in enumerate(plan_data["steps"], start=1)
+    ]
+
+    result = {"plan": plan_data, "execution_deadline": deadline, **usage_updates}
 
     if time.time() >= deadline:
         result["termination_reason"] = "time_limit"
@@ -226,8 +294,14 @@ def worker_node(state: AgentState, config: RunnableConfig) -> dict:
         project_directory=proj_dir,
     )
 
-    if state.get("plan"):
-        sys_prompt += f"\n\n📋 全局计划：\n{state['plan']}\n请在 <thought> 中声明进度。"
+    plan = state.get("plan")
+    if plan and isinstance(plan, dict):
+        plan_text = json.dumps(state["plan"], ensure_ascii=False, indent=2)
+
+        sys_prompt += (
+            f"\n\n📋 全局计划（结构化 JSON）：\n{plan_text}"
+            "\n请参考全局计划执行任务，并在 <thought> 中说明当前正在处理的步骤。"
+        )
 
     messages = [SystemMessage(content=sys_prompt)] + state["messages"]
 
@@ -471,7 +545,13 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
 
         return result
 
-    history_text = "".join([f"[{m.type}]: {m.content}\n" for m in history_to_compress])
+    history_text = "".join(
+        [
+            f"[{m.type}]: "
+            f"{'[历史数据已回收。工具：' + (m.name or '未知工具') + ']' if isinstance(m, ToolMessage) and len(str(m.content)) > 150 else m.content}\n"
+            for m in history_to_compress
+        ]
+    )
 
     if time.time() >= deadline:
         result = {

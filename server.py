@@ -102,7 +102,6 @@ async def websocket_endpoint(ws: WebSocket):
                 merged_configurable = {**base_configurable, "thread_id": thread_id}
                 run_config: RunnableConfig = {
                     "configurable": merged_configurable,
-                    "recursion_limit": merged_configurable.get("recursion_limit", 100),
                 }
 
                 current_input = (

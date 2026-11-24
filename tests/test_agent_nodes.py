@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from agent import (
+    AgentPlan,
+    PlanStep,
     compress_node,
     planner_node,
     should_continue,
@@ -16,10 +18,33 @@ from agent import (
 from tool_result import ErrorCode
 
 
+class FakeStructuredLLM:
+    def __init__(self, parent):
+        self.parent = parent
+
+    def invoke(self, messages, config=None):
+        self.parent.structured_calls.append({"messages": messages, "config": config})
+
+        return {
+            "raw": self.parent.response,
+            "parsed": self.parent.parsed,
+            "parsing_error": self.parent.parsing_error,
+        }
+
+
 class FakeLLM:
-    def __init__(self, response):
+    def __init__(self, response, parsed=None, parsing_error=None):
         self.response = response
+        self.parsed = parsed
+        self.parsing_error = parsing_error
+
         self.calls = []
+        self.structured_calls = []
+
+    def with_structured_output(self, schema, **kwargs):
+        self.structured_output_options = {"schema": schema, **kwargs}
+
+        return FakeStructuredLLM(self)
 
     def invoke(self, messages, config=None):
         self.calls.append({"messages": messages, "config": config})
@@ -44,7 +69,14 @@ def test_planner_node_creates_plan_from_first_user_message():
         AIMessage(
             content="- [ ] 分析项目",
             usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
-        )
+        ),
+        parsed=AgentPlan(
+            goal="分析当前项目",
+            steps=[
+                PlanStep(description="分析项目结构"),
+                PlanStep(description="检查核心代码"),
+            ],
+        ),
     )
     state: Any = {
         "messages": [HumanMessage(content="分析当前项目")],
@@ -53,17 +85,29 @@ def test_planner_node_creates_plan_from_first_user_message():
 
     result = planner_node(state, {"configurable": {"llm": llm}})
 
-    assert result["plan"] == "- [ ] 分析项目"
+    assert result["plan"] == {
+        "goal": "分析当前项目",
+        "steps": [
+            {"id": "step-1", "description": "分析项目结构"},
+            {"id": "step-2", "description": "检查核心代码"},
+        ],
+    }
     assert result["llm_call_count"] == 1
     assert result["prompt_tokens"] == 10
     assert result["completion_tokens"] == 5
     assert result["total_tokens"] == 15
-    assert "分析当前项目" in llm.calls[0]["messages"][0].content
+    assert "分析当前项目" in llm.structured_calls[0]["messages"][0].content
 
 
 def test_planner_node_skips_planning_when_plan_already_exists():
     llm = FakeLLM(AIMessage(content="不应被使用"))
-    state: Any = {"messages": [HumanMessage(content="继续")], "plan": "已有计划"}
+    state: Any = {
+        "messages": [HumanMessage(content="继续")],
+        "plan": {
+            "goal": "分析当前项目",
+            "steps": [{"id": "step-1", "description": "拆解项目"}],
+        },
+    }
 
     result = planner_node(state, {"configurable": {"llm": llm}})
 
@@ -84,8 +128,14 @@ def test_worker_node_builds_system_prompt_and_increments_step_count(tmp_path):
     tools_list = [SimpleNamespace(name="read_file", description="读取文件")]
     state: Any = {
         "messages": [HumanMessage(content="分析项目")],
-        "plan": "- [ ] 读取入口文件",
         "step_count": 2,
+        "plan": {
+            "goal": "分析项目",
+            "steps": [
+                {"id": "step-1", "description": "拆解项目"},
+                {"id": "step-2", "description": "分析项目"},
+            ],
+        },
     }
     config: Any = {
         "configurable": {
@@ -103,7 +153,7 @@ def test_worker_node_builds_system_prompt_and_increments_step_count(tmp_path):
     system_prompt = llm_with_tools.calls[0]["messages"][0].content
     assert str(tmp_path) in system_prompt
     assert "read_file: 读取文件" in system_prompt
-    assert "读取入口文件" in system_prompt
+    assert "全局计划" in system_prompt
     assert result["token_usage_missing_count"] == 1
     assert "termination_reason" not in result
 
@@ -236,3 +286,91 @@ def test_compress_node_requires_llm():
             {"messages": [HumanMessage(content="任务")]},  # type: ignore[arg-type]
             {"configurable": {}},
         )
+
+
+def test_planner_node_creates_structured_plan_from_first_user_message():
+    llm = FakeLLM(
+        AIMessage(
+            content="结构化计划原始响应",
+            usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        ),
+        parsed=AgentPlan(
+            goal="分析当前项目",
+            steps=[
+                PlanStep(description="分析项目结构"),
+                PlanStep(description="检查核心代码"),
+            ],
+        ),
+    )
+
+    state: Any = {"messages": [HumanMessage(content="分析当前项目")], "plan": {}}
+
+    result = planner_node(state, {"configurable": {"llm": llm}})
+
+    assert result["plan"] == {
+        "goal": "分析当前项目",
+        "steps": [
+            {"id": "step-1", "description": "分析项目结构"},
+            {"id": "step-2", "description": "检查核心代码"},
+        ],
+    }
+
+    assert result["llm_call_count"] == 1
+
+    assert result["prompt_tokens"] == 10
+    assert result["completion_tokens"] == 5
+    assert result["total_tokens"] == 15
+
+    assert "分析当前项目" in llm.structured_calls[0]["messages"][0].content
+
+    assert llm.structured_output_options["schema"] is AgentPlan
+
+    assert llm.structured_output_options["method"] == "function_calling"
+
+    assert llm.structured_output_options["include_raw"] is True
+
+
+def test_planner_node_records_structured_output_failure_and_stops():
+    llm = FakeLLM(
+        AIMessage(
+            content="无法解析的响应",
+            usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        ),
+        parsed=None,
+        parsing_error=ValueError("字段缺失"),
+    )
+
+    state: Any = {"messages": [HumanMessage(content="分析当前项目")], "plan": {}}
+
+    result = planner_node(state, {"configurable": {"llm": llm}})
+
+    assert result["termination_reason"] == "planning_error"
+
+    assert "字段缺失" in result["planning_error"]
+
+    assert result["llm_call_count"] == 1
+
+    assert result["prompt_tokens"] == 10
+
+
+def test_planner_node_replaces_legacy_markdown_plan():
+    llm = FakeLLM(
+        AIMessage(
+            content="结构化计划原始响应",
+        ),
+        parsed=AgentPlan(goal="升级后的计划", steps=[PlanStep(description="重新规划")]),
+    )
+
+    state: Any = {
+        "messages": [HumanMessage(content="继续")],
+        "plan": "- [ ] 旧版 Markdown 计划",
+    }
+
+    result = planner_node(state, {"configurable": {"llm": llm}})
+
+    assert result["plan"] == {
+        "goal": "升级后的计划",
+        "steps": [{"id": "step-1", "description": "重新规划"}],
+    }
+
+    assert len(llm.structured_calls) == 1
