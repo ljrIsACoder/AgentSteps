@@ -15,6 +15,7 @@ from agent import (
     should_continue,
     tool_node,
     worker_node,
+    replanner_node,
 )
 
 
@@ -401,8 +402,8 @@ def test_planner_counts_llm_calls_and_tokens(tmp_path):
     assert result["plan"] == {
         "goal": "分析项目",
         "steps": [
-            {"id": "step-1", "description": "分析项目结构"},
-            {"id": "step-2", "description": "检查核心代码"},
+            {"id": "step-1", "description": "分析项目结构", "status": "pending"},
+            {"id": "step-2", "description": "检查核心代码", "status": "pending"},
         ],
     }
 
@@ -568,6 +569,36 @@ def test_compress_stops_when_execution_deadline_is_exceeded(tmp_path):
     ]
 
     result = compress_node(
+        state,
+        make_config(tmp_path, llm),
+    )
+
+    assert result["termination_reason"] == "time_limit"
+
+    assert llm.calls == []
+
+
+def test_replanner_stops_when_execution_deadline_is_exceeded(tmp_path):
+
+    llm = FakeLLM(make_ai_message("不应该被调用"))
+
+    state = make_state(
+        execution_deadline=time.time() - 1,
+    )
+
+    state["plan"] = {
+        "goal": "分析项目",
+        "steps": [
+            {
+                "id": "step-1",
+                "description": "读取配置文件",
+                "status": "failed",
+                "failure_reason": "文件不存在",
+            }
+        ],
+    }
+
+    result = replanner_node(
         state,
         make_config(tmp_path, llm),
     )

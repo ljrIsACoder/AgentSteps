@@ -6,6 +6,9 @@ from typing import Any
 from types import SimpleNamespace
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from langgraph.prebuilt import ToolNode
+from langgraph.graph import StateGraph, START, END
+
 from agent import (
     AgentPlan,
     PlanStep,
@@ -14,6 +17,11 @@ from agent import (
     should_continue,
     tool_node,
     worker_node,
+    AgentState,
+    update_plan,
+    reject_mixed_tools,
+    replanner_node,
+    should_replan_after_plan_update,
 )
 from tool_result import ErrorCode
 
@@ -88,8 +96,8 @@ def test_planner_node_creates_plan_from_first_user_message():
     assert result["plan"] == {
         "goal": "分析当前项目",
         "steps": [
-            {"id": "step-1", "description": "分析项目结构"},
-            {"id": "step-2", "description": "检查核心代码"},
+            {"id": "step-1", "description": "分析项目结构", "status": "pending"},
+            {"id": "step-2", "description": "检查核心代码", "status": "pending"},
         ],
     }
     assert result["llm_call_count"] == 1
@@ -310,8 +318,8 @@ def test_planner_node_creates_structured_plan_from_first_user_message():
     assert result["plan"] == {
         "goal": "分析当前项目",
         "steps": [
-            {"id": "step-1", "description": "分析项目结构"},
-            {"id": "step-2", "description": "检查核心代码"},
+            {"id": "step-1", "description": "分析项目结构", "status": "pending"},
+            {"id": "step-2", "description": "检查核心代码", "status": "pending"},
         ],
     }
 
@@ -370,7 +378,286 @@ def test_planner_node_replaces_legacy_markdown_plan():
 
     assert result["plan"] == {
         "goal": "升级后的计划",
-        "steps": [{"id": "step-1", "description": "重新规划"}],
+        "steps": [{"id": "step-1", "description": "重新规划", "status": "pending"}],
     }
 
     assert len(llm.structured_calls) == 1
+
+
+def test_update_plan_changes_step_status():
+    plan = {
+        "goal": "分析项目",
+        "steps": [{"id": "step-1", "description": "分析项目结构", "status": "pending"}],
+    }
+
+    state: Any = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "update_plan",
+                        "args": {
+                            "step_id": "step-1",
+                            "status": "in_progress",
+                        },
+                        "id": "call-plan-1",
+                    }
+                ],
+            )
+        ],
+        "plan": plan,
+        "step_count": 0,
+    }
+
+    builder = StateGraph(AgentState)
+    builder.add_node("plan_tool", ToolNode([update_plan]))
+    builder.add_edge(START, "plan_tool")
+    builder.add_edge("plan_tool", END)
+
+    graph = builder.compile()
+
+    result = graph.invoke(state)
+
+    assert result["plan"]["steps"][0]["status"] == "in_progress"
+
+    assert plan["steps"][0]["status"] == "pending"
+
+
+def test_update_plan_rejects_unknown_step():
+    state: Any = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "update_plan",
+                        "args": {
+                            "step_id": "step-999",
+                            "status": "completed",
+                        },
+                        "id": "call-invalid",
+                    }
+                ],
+            )
+        ],
+        "plan": {
+            "goal": "分析项目",
+            "steps": [
+                {
+                    "id": "step-1",
+                    "description": "分析项目结构",
+                    "status": "pending",
+                }
+            ],
+        },
+        "step_count": 0,
+    }
+
+    builder = StateGraph(AgentState)
+    builder.add_node("plan_tool", ToolNode([update_plan]))
+    builder.add_edge(START, "plan_tool")
+    builder.add_edge("plan_tool", END)
+
+    result = builder.compile().invoke(state)
+
+    # 【验证1】不存在的任务没有改变原计划
+    assert result["plan"]["steps"][0]["status"] == "pending"
+
+    # 【验证2】返回错误 ToolMessage，而不是伪造成功
+    assert result["messages"][-1].status == "error"
+    assert "step-999" in result["messages"][-1].content
+
+
+def test_reject_mixed_plan_and_business_tools():
+    state: Any = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "update_plan",
+                        "args": {
+                            "step_id": "step-1",
+                            "status": "completed",
+                        },
+                        "id": "call-1",
+                    },
+                    {
+                        "name": "read_file",
+                        "args": {"file_path": "a.py"},
+                        "id": "call-2",
+                    },
+                ],
+            )
+        ],
+    }
+
+    assert should_continue(state) == "reject_mixed_tools"
+
+    result = reject_mixed_tools(state)
+
+    assert len(result["messages"]) == 2
+    assert all(msg.status == "error" for msg in result["messages"])
+
+    assert "plan" not in result
+
+
+def test_update_plan_marks_failed_with_reason():
+    plan = {
+        "goal": "分析项目",
+        "steps": [
+            {
+                "id": "step-1",
+                "description": "读取配置文件",
+                "status": "pending",
+            }
+        ],
+    }
+
+    state: Any = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "update_plan",
+                        "args": {
+                            "step_id": "step-1",
+                            "status": "failed",
+                            "reason": "目标文件不存在",
+                        },
+                        "id": "call-failed",
+                    }
+                ],
+            )
+        ],
+        "plan": plan,
+        "step_count": 0,
+    }
+
+    builder = StateGraph(AgentState)
+    builder.add_node("plan_tool", ToolNode([update_plan]))
+    builder.add_edge(START, "plan_tool")
+    builder.add_edge("plan_tool", END)
+
+    result = builder.compile().invoke(state)
+
+    assert result["plan"]["steps"][0]["status"] == "failed"
+    assert result["plan"]["steps"][0]["failure_reason"] == "目标文件不存在"
+
+    assert result["messages"][-1].status == "success"
+
+
+def test_replanner_node_preserves_completed_steps_and_creates_new_steps():
+    llm = FakeLLM(
+        AIMessage(
+            content="重规划结果",
+            usage_metadata={
+                "input_tokens": 20,
+                "output_tokens": 10,
+                "total_tokens": 30,
+            },
+        ),
+        parsed=AgentPlan(
+            goal="新的目标",
+            steps=[
+                PlanStep(description="搜索替代配置文件"),
+                PlanStep(description="分析替代配置文件"),
+            ],
+        ),
+    )
+
+    state: Any = {
+        "messages": [
+            HumanMessage(content="分析当前项目"),
+            ToolMessage(
+                content="步骤 step-2 已更新为 failed，失败原因：文件不存在",
+                tool_call_id="call-failed",
+                name="update_plan",
+            ),
+        ],
+        "plan": {
+            "goal": "分析当前项目",
+            "steps": [
+                {
+                    "id": "step-1",
+                    "description": "分析项目结构",
+                    "status": "completed",
+                },
+                {
+                    "id": "step-2",
+                    "description": "读取配置文件",
+                    "status": "failed",
+                    "failure_reason": "文件不存在",
+                },
+                {
+                    "id": "step-3",
+                    "description": "分析项目依赖",
+                    "status": "pending",
+                },
+            ],
+        },
+        "llm_call_count": 2,
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "total_tokens": 150,
+    }
+
+    result = replanner_node(
+        state,
+        {"configurable": {"llm": llm}},
+    )
+
+    # 【验证1】原始目标保持不变
+    assert result["plan"]["goal"] == "分析当前项目"
+
+    steps = result["plan"]["steps"]
+
+    # 【验证2】已完成步骤被保留
+    assert steps[0]["id"] == "step-1"
+    assert steps[0]["status"] == "completed"
+
+    # 【验证3】失败步骤和原有待执行步骤被替换
+    assert len(steps) == 3
+    assert steps[1]["id"] == "step-4"
+    assert steps[1]["description"] == "搜索替代配置文件"
+    assert steps[1]["status"] == "pending"
+
+    assert steps[2]["id"] == "step-5"
+    assert steps[2]["description"] == "分析替代配置文件"
+
+    # 【验证4】重规划使用了失败原因
+    prompt = llm.structured_calls[0]["messages"][0].content
+    assert "文件不存在" in prompt
+    assert "分析当前项目" in prompt
+
+    # 【验证5】Token 统计正常
+    assert result["llm_call_count"] == 3
+    assert result["prompt_tokens"] == 120
+    assert result["completion_tokens"] == 60
+    assert result["total_tokens"] == 180
+
+
+def test_should_replan_after_plan_update():
+    failed_state: Any = {
+        "plan": {
+            "steps": [
+                {"id": "step-1", "status": "completed"},
+                {"id": "step-2", "status": "failed"},
+            ]
+        }
+    }
+
+    normal_state: Any = {
+        "plan": {
+            "steps": [
+                {"id": "step-1", "status": "completed"},
+                {"id": "step-2", "status": "in_progress"},
+            ]
+        }
+    }
+
+    assert should_replan_after_plan_update(failed_state) == "replanner_node"
+
+    assert should_replan_after_plan_update(normal_state) == "compress_node"

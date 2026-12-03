@@ -5,7 +5,7 @@ import hashlib
 import platform
 from string import Template
 from pydantic import BaseModel, Field
-from typing import TypedDict, Annotated, Any, NotRequired
+from typing import TypedDict, Annotated, Any, NotRequired, Literal
 
 from langchain_core.messages import (
     BaseMessage,
@@ -15,9 +15,13 @@ from langchain_core.messages import (
     HumanMessage,
     RemoveMessage,
 )
+from langchain_core.tools import tool
+from langchain_core.runnables import RunnableConfig
+
+from langgraph.types import Command
 from langgraph.graph.message import add_messages
 from langgraph.graph import StateGraph, START, END
-from langchain_core.runnables import RunnableConfig
+from langgraph.prebuilt import ToolNode, ToolRuntime
 
 from tools import (
     read_file,
@@ -30,7 +34,13 @@ from tools import (
 )
 from tool_result import ToolResult, ErrorCode
 from recovery_policy import get_recovery_advice
-from prompt_template import react_system_prompt_template
+from prompt_template import (
+    react_system_prompt_template,
+    planner_prompt_template,
+    replanner_prompt_template,
+    plan_progress_prompt_template,
+    history_summary_prompt_template,
+)
 
 
 # 全局状态（State）的数据结构
@@ -73,6 +83,93 @@ class AgentPlan(BaseModel):
     steps: list[PlanStep] = Field(min_length=1, description="按照执行顺序排列的子任务")
 
 
+@tool
+def update_plan(
+    step_id: str,
+    status: Literal["in_progress", "completed", "failed"],
+    runtime: ToolRuntime,
+    reason: str | None = None,
+) -> Command:
+    """
+    更新现有计划中某个步骤的执行状态
+
+    每次只更新一个步骤。
+    只有实际开始执行时才能标记 in_progress:
+    有充分执行依据时才能标记 completed：
+    无法完成时标记 failed, 并提供原因。
+    """
+
+    # 通过LangGraph原生运行时读取State
+    # runtime参数不会暴露在LLM的工具Schema中
+    plan = runtime.state.get("plan", {})
+
+    steps = plan.get("steps", []) if isinstance(plan, dict) else []
+
+    # 复制现有步骤，避免直接修改输入State
+    updated_steps = [dict(step) for step in steps]
+
+    target = next((step for step in updated_steps if step["id"] == step_id), None)
+
+    # 不允许更新不存在的计划步骤
+    if target is None:
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        content=f"更新失败：计划中不存在步骤{step_id}",
+                        tool_call_id=runtime.tool_call_id,
+                        name="update_plan",
+                        status="error",
+                    )
+                ]
+            }
+        )
+
+    if status == "failed" and not (reason and reason.strip()):
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        content="更新失败，将步骤标记为failed时必须提供reason",
+                        tool_call_id=runtime.tool_call_id,
+                        name="update_plan",
+                        status="error",
+                    )
+                ]
+            }
+        )
+
+    target["status"] = status
+
+    if status == "failed" and reason:
+        target["failure_reason"] = reason.strip()
+    else:
+        target.pop("failure_reason", None)
+
+    message_content = f"步骤 {step_id} 已更新为 {status}"
+
+    if status == "failed" and reason:
+        message_content += f", 失败原因：{reason.strip()}"
+
+    return Command(
+        update={
+            "plan": {
+                **plan,
+                "steps": updated_steps,
+            },
+            # 重点：工具调用必须有对应的 ToolMessage
+            "messages": [
+                ToolMessage(
+                    content=message_content,
+                    tool_call_id=runtime.tool_call_id,
+                    name="update_plan",
+                    status="success",
+                )
+            ],
+        }
+    )
+
+
 def planner_node(state: AgentState, config: RunnableConfig) -> dict:
     """规划节点"""
     existing_plan = state.get("plan")
@@ -94,11 +191,7 @@ def planner_node(state: AgentState, config: RunnableConfig) -> dict:
         raise ValueError("Config 字典中缺少 llm 实例，请检查 build_graph 的依赖注入")
 
     user_input = state["messages"][0].content
-    prompt = (
-        "作为任务规划器，请分析用户目标，并将其拆解为清晰、可执行、按顺序排列的子任务。"
-        "每个步骤只描述一个可执行的子任务；不要输出 Markdown 或额外解释。"
-        f"\n用户任务：{user_input}"
-    )
+    prompt = Template(planner_prompt_template).substitute(user_input=user_input)
 
     structured_llm = llm.with_structured_output(
         AgentPlan, method="function_calling", include_raw=True
@@ -144,7 +237,7 @@ def planner_node(state: AgentState, config: RunnableConfig) -> dict:
     plan_data = validated_plan.model_dump(mode="json")
 
     plan_data["steps"] = [
-        {"id": f"step-{index}", **step}
+        {"id": f"step-{index}", "status": "pending", **step}
         for index, step in enumerate(plan_data["steps"], start=1)
     ]
 
@@ -153,6 +246,152 @@ def planner_node(state: AgentState, config: RunnableConfig) -> dict:
     if time.time() >= deadline:
         result["termination_reason"] = "time_limit"
         return result
+
+    return result
+
+
+def replanner_node(state: AgentState, config: RunnableConfig) -> dict:
+    """重新规划节点：根据执行反馈重新生成未完成部分的计划"""
+
+    if state.get("termination_reason"):
+        return {}
+
+    deadline = _get_execution_deadline(state, config)
+
+    if time.time() >= deadline:
+        return {"execution_deadline": deadline, "termination_reason": "time_limit"}
+
+    plan = state.get("plan", {})
+
+    if not isinstance(plan, dict) or not plan:
+        return {}
+
+    existing_steps = [
+        dict(step) for step in plan.get("steps", []) if isinstance(step, dict)
+    ]
+
+    failed_steps = [step for step in existing_steps if step.get("status") == "failed"]
+
+    if not failed_steps:
+        return {}
+
+    completed_steps = [
+        step for step in existing_steps if step.get("status") == "completed"
+    ]
+
+    configurable = config.get("configurable", {})
+    llm = configurable.get("llm")
+
+    if not llm:
+        raise ValueError("Config 字典中缺少 llm 实例")
+
+    user_task = str(state["messages"][0].content)
+
+    recent_context = []
+
+    for message in state.get("messages", [])[-8:]:
+        content = str(getattr(message, "content", ""))
+
+        if len(content) > 1200:
+            content = content[:1200] + "\n...[截断]"
+
+        recent_context.append(f"[{message.type}]: {content}")
+
+    context_text = "\n".join(recent_context)
+
+    prompt = Template(replanner_prompt_template).substitute(
+        user_task=user_task,
+        current_plan=json.dumps(plan, ensure_ascii=False, indent=2),
+        failed_steps=json.dumps(failed_steps, ensure_ascii=False, indent=2),
+        recent_context=context_text,
+    )
+
+    structured_llm = llm.with_structured_output(
+        AgentPlan, method="function_calling", include_raw=True
+    )
+
+    structured_result = structured_llm.invoke(
+        [HumanMessage(content=prompt)], config=config
+    )
+
+    raw_msg = (
+        structured_result.get("raw") if isinstance(structured_result, dict) else None
+    )
+
+    parsed_plan = (
+        structured_result.get("parsed") if isinstance(structured_result, dict) else None
+    )
+
+    parsing_error = (
+        structured_result.get("parsing_error")
+        if isinstance(structured_result, dict)
+        else None
+    )
+
+    if isinstance(raw_msg, AIMessage):
+        usage_updates = _record_token_usage(state, raw_msg)
+    else:
+        usage_updates = {
+            "llm_call_count": state.get("llm_call_count", 0) + 1,
+            "token_usage_missing_count": (
+                state.get("token_usage_missing_count", 0) + 1
+            ),
+        }
+
+    try:
+        if not isinstance(structured_result, dict):
+            raise ValueError("Replanner 返回结果不是预期的字典")
+
+        if parsing_error is not None:
+            raise ValueError(f"重规划结构化输出解析失败：{parsing_error}")
+
+        if parsed_plan is None:
+            raise ValueError("Replanner 没有返回有效计划")
+
+        validated_plan = (
+            parsed_plan
+            if isinstance(parsed_plan, AgentPlan)
+            else AgentPlan.model_validate(parsed_plan)
+        )
+
+    except Exception as exc:
+        return {
+            "execution_deadline": deadline,
+            "termination_reason": "planning_error",
+            "planning_error": str(exc),
+            **usage_updates,
+        }
+
+    next_step_number = 1
+
+    for step in existing_steps:
+        step_id = step.get("id")
+
+        if isinstance(step_id, str) and step_id.startswith("step-"):
+            suffix = step_id[5:]
+
+            if suffix.isdigit():
+                next_step_number = max(next_step_number, int(suffix) + 1)
+
+    new_steps = [
+        {
+            "id": f"step-{next_step_number + index}",
+            "description": step.description,
+            "status": "pending",
+        }
+        for index, step in enumerate(validated_plan.steps)
+    ]
+
+    updated_plan = {
+        **plan,
+        "goal": plan.get("goal") or validated_plan.goal,
+        "steps": completed_steps + new_steps,
+    }
+
+    result = {"plan": updated_plan, "execution_deadline": deadline, **usage_updates}
+
+    if time.time() >= deadline:
+        result["termination_reason"] = "time_limit"
 
     return result
 
@@ -298,9 +537,8 @@ def worker_node(state: AgentState, config: RunnableConfig) -> dict:
     if plan and isinstance(plan, dict):
         plan_text = json.dumps(state["plan"], ensure_ascii=False, indent=2)
 
-        sys_prompt += (
-            f"\n\n📋 全局计划（结构化 JSON）：\n{plan_text}"
-            "\n请参考全局计划执行任务，并在 <thought> 中说明当前正在处理的步骤。"
+        sys_prompt += Template(plan_progress_prompt_template).substitute(
+            plan_text=plan_text
         )
 
     messages = [SystemMessage(content=sys_prompt)] + state["messages"]
@@ -563,9 +801,10 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
 
         return result
 
-    ai_msg = llm.invoke(
-        [HumanMessage(content=f"提炼核心结论：\n{history_text}")], config=config
+    summary_prompt = Template(history_summary_prompt_template).substitute(
+        history_text=history_text
     )
+    ai_msg = llm.invoke([HumanMessage(content=summary_prompt)], config=config)
 
     usage_updates = _record_token_usage(state, ai_msg)
 
@@ -584,14 +823,67 @@ def compress_node(state: AgentState, config: RunnableConfig) -> dict:
     return result
 
 
+# 拒绝不符合本轮执行约定的混合工具调用
+def reject_mixed_tools(state: AgentState) -> dict:
+    raw = ToolResult.fail(
+        ErrorCode.INVALID_ARGUMENT, "update_plan 必须单独调用，不能与其他工具同时调用"
+    ).model_dump(mode="json")
+
+    last_message = state["messages"][-1]
+
+    if not isinstance(last_message, AIMessage):
+        raise TypeError("reject_mixed_tools expects the last message to be AIMessage")
+
+    tool_messages = []
+
+    for tc in last_message.tool_calls:
+        tool_id = tc.get("id")
+
+        if not isinstance(tool_id, str) or not tool_id.strip():
+            raise ValueError(
+                "工具调用缺少有效的 tool_call_id，无法生成对应的 ToolMessage"
+            )
+
+        tool_messages.append(_to_tool_message(raw, tc["name"], tool_id))
+
+    return {"messages": tool_messages}
+
+
 def should_continue(state: AgentState) -> str:
     if state.get("termination_reason"):
         return END
 
-    if getattr(state["messages"][-1], "tool_calls", None):
-        return "tool_node"
+    tool_calls = getattr(state["messages"][-1], "tool_calls", [])
 
-    return END
+    if not tool_calls:
+        return END
+
+    has_plan_update = any(call["name"] == "update_plan" for call in tool_calls)
+
+    if has_plan_update:
+        if len(tool_calls) != 1:
+            return "reject_mixed_tools"
+
+        return "plan_tool_node"
+
+    return "tool_node"
+
+
+def should_replan_after_plan_update(state: AgentState) -> str:
+    """判断计划更新后是否需要触发重规划"""
+
+    if state.get("termination_reason"):
+        return END
+
+    plan = state.get("plan", {})
+    steps = plan.get("steps", []) if isinstance(plan, dict) else []
+
+    has_failed_step = any(step.get("status") == "failed" for step in steps)
+
+    if has_failed_step:
+        return "replanner_node"
+
+    return "compress_node"
 
 
 def build_graph(
@@ -614,7 +906,7 @@ def build_graph(
     if max_execution_seconds <= 0:
         raise ValueError("max_execution_seconds 必须大于 0")
 
-    tools_list = [
+    business_tools = [
         read_file,
         write_to_file,
         edit_file,
@@ -623,8 +915,11 @@ def build_graph(
         run_terminal_command,
         search_workspace,
     ]
+
+    tools_list = [*business_tools, update_plan]
+
     llm_with_tools = llm.bind_tools(tools_list)
-    tools_map = {t.name: t for t in tools_list}
+    tools_map = {t.name: t for t in business_tools}
 
     configurable = {
         "llm": llm,
@@ -643,19 +938,42 @@ def build_graph(
     workflow.add_node("worker_node", worker_node)
     workflow.add_node("tool_node", tool_node)
     workflow.add_node("compress_node", compress_node)
+    workflow.add_node("plan_tool_node", ToolNode([update_plan]))
+    workflow.add_node("reject_mixed_tools", reject_mixed_tools)
+    workflow.add_node("replanner_node", replanner_node)
 
     workflow.add_edge(START, "planner_node")
     workflow.add_edge("planner_node", "worker_node")
     workflow.add_conditional_edges(
-        "worker_node", should_continue, {"tool_node": "tool_node", END: END}
+        "worker_node",
+        should_continue,
+        {
+            "tool_node": "tool_node",
+            "plan_tool_node": "plan_tool_node",
+            "reject_mixed_tools": "reject_mixed_tools",
+            END: END,
+        },
     )
     workflow.add_edge("tool_node", "compress_node")
     workflow.add_edge("compress_node", "worker_node")
 
-    # 每轮 Agent 决策最多涉及：
-    # worker_node -> tool_node -> compress_node
-    # 额外预留规划节点和结束缓冲
-    recursion_limit = max_steps * 3 + 10
+    workflow.add_conditional_edges(
+        "plan_tool_node",
+        should_replan_after_plan_update,
+        {
+            "replanner_node": "replanner_node",
+            "compress_node": "compress_node",
+            END: END,
+        },
+    )
+    workflow.add_edge("replanner_node", "compress_node")
+
+    workflow.add_edge("reject_mixed_tools", "compress_node")
+
+    # 普通执行路径：worker -> tool -> compress
+    # 重规划路径：worker -> plan_tool -> replanner -> compress
+    # 重规划路径比普通路径多经过一个节点
+    recursion_limit = max_steps * 4 + 10
 
     return workflow.compile(
         checkpointer=memory, interrupt_before=["tool_node"]
