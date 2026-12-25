@@ -40,7 +40,11 @@ from prompt_template import (
     replanner_prompt_template,
     plan_progress_prompt_template,
     history_summary_prompt_template,
+    completion_feedback_prompt_template,
 )
+
+# 最多允许一次补充执行，防止无限循环
+MAX_COMPLETION_RETRIES = 1
 
 
 # 全局状态（State）的数据结构
@@ -68,6 +72,11 @@ class AgentState(TypedDict):
 
     plan: dict[str, Any]
     planning_error: NotRequired[str]
+
+    # 计划完成性检查状态
+    completion_retry_count: NotRequired[int]
+    completion_feedback: NotRequired[str | None]
+    completion_verified: NotRequired[bool]
 
 
 class PlanStep(BaseModel):
@@ -541,6 +550,12 @@ def worker_node(state: AgentState, config: RunnableConfig) -> dict:
             plan_text=plan_text
         )
 
+    completion_feedback = state.get("completion_feedback")
+    if completion_feedback:
+        sys_prompt += Template(completion_feedback_prompt_template).substitute(
+            feedback=completion_feedback
+        )
+
     messages = [SystemMessage(content=sys_prompt)] + state["messages"]
 
     ai_msg = llm_with_tools.invoke(messages, config=config)
@@ -558,6 +573,8 @@ def worker_node(state: AgentState, config: RunnableConfig) -> dict:
         "tool_call_count": current_tool_calls,
         "tool_call_request_count": next_tool_requests,
         "execution_deadline": deadline,
+        "completion_feedback": None,
+        "completion_verified": False,
         **usage_updates,
     }
 
@@ -849,6 +866,102 @@ def reject_mixed_tools(state: AgentState) -> dict:
     return {"messages": tool_messages}
 
 
+def verify_plan_completion_node(state: AgentState) -> dict:
+    """
+    计划完成性检查节点
+
+    检查所有计划步骤是否已经完成
+    如果仍有未完成步骤，则反馈给 Worker
+    最多允许一次补充执行
+    """
+
+    if state.get("termination_reason"):
+        return {}
+
+    plan = state.get("plan", {})
+    steps = plan.get("steps", []) if isinstance(plan, dict) else []
+
+    # 【检查1】找出所有未完成的步骤
+    # 只有 completed 才算真正通过计划完成性检查
+    unfinished_steps = [
+        step
+        for step in steps
+        if not isinstance(step, dict) or step.get("status") != "completed"
+    ]
+
+    # 【检查2】所有步骤均已完成，允许结束
+    if not unfinished_steps:
+        return {"completion_verified": True, "completion_feedback": None}
+
+    # 整理未完成步骤，提供给 Worker
+    unfinished_text = "\n".join(
+        (
+            f"- {step.get('id', 'unknown')}: "
+            f"{step.get('description', '未命名步骤')} "
+            f"(当前状态：{step.get('status', 'unknown')})"
+        )
+        if isinstance(step, dict)
+        else f"- 无效计划步骤: {step!r}"
+        for step in unfinished_steps
+    )
+
+    retry_count = state.get("completion_retry_count", 0)
+
+    # 【检查3】第一次检查失败，要求 Worker 补充执行
+    if retry_count < MAX_COMPLETION_RETRIES:
+        feedback = (
+            "计划完成性检查未通过，不能直接向用户报告任务已经完成。\n"
+            f"尚未完成的步骤：\n{unfinished_text}\n"
+            "请继续执行尚未完成的步骤。"
+            "如果确实无法完成，请调用 update_plan 标记 failed 并提供原因。"
+        )
+
+        return {
+            "completion_retry_count": retry_count + 1,
+            "completion_verified": False,
+            "completion_feedback": feedback,
+        }
+
+    # 【检查4】补充执行后仍然没有完成，不再无限循环
+    last_message = state["messages"][-1]
+
+    previous_content = (
+        str(last_message.content).strip() if isinstance(last_message, AIMessage) else ""
+    )
+
+    warning = (
+        "⚠️ 任务未通过计划完成性检查，以下步骤尚未标记为 completed：\n"
+        f"{unfinished_text}\n"
+        "系统已停止自动执行，当前结果不能视为完整完成。"
+    )
+
+    final_content = f"{previous_content}\n\n{warning}" if previous_content else warning
+
+    # 使用相同 message id时， add_messages 会替换原消息
+    # 避免重复保留一条未经验证的最终答复
+
+    if isinstance(last_message, AIMessage) and last_message.id:
+        final_message = AIMessage(content=final_content, id=last_message.id)
+    else:
+        final_message = AIMessage(content=final_content)
+
+    return {
+        "messages": [final_message],
+        "completion_verified": False,
+        "completion_feedback": None,
+        "termination_reason": "incomplete_plan",
+    }
+
+
+def route_after_completion_check(state: AgentState) -> str:
+    """根据计划完成性检查结果决定下一步"""
+
+    if state.get("termination_reason") or state.get("completion_verified"):
+        return END
+
+    return "worker_node"
+
+
 def should_continue(state: AgentState) -> str:
     if state.get("termination_reason"):
         return END
@@ -856,7 +969,7 @@ def should_continue(state: AgentState) -> str:
     tool_calls = getattr(state["messages"][-1], "tool_calls", [])
 
     if not tool_calls:
-        return END
+        return "verify_plan_completion_node"
 
     has_plan_update = any(call["name"] == "update_plan" for call in tool_calls)
 
@@ -941,6 +1054,7 @@ def build_graph(
     workflow.add_node("plan_tool_node", ToolNode([update_plan]))
     workflow.add_node("reject_mixed_tools", reject_mixed_tools)
     workflow.add_node("replanner_node", replanner_node)
+    workflow.add_node("verify_plan_completion_node", verify_plan_completion_node)
 
     workflow.add_edge(START, "planner_node")
     workflow.add_edge("planner_node", "worker_node")
@@ -951,6 +1065,15 @@ def build_graph(
             "tool_node": "tool_node",
             "plan_tool_node": "plan_tool_node",
             "reject_mixed_tools": "reject_mixed_tools",
+            "verify_plan_completion_node": "verify_plan_completion_node",
+            END: END,
+        },
+    )
+    workflow.add_conditional_edges(
+        "verify_plan_completion_node",
+        route_after_completion_check,
+        {
+            "worker_node": "worker_node",
             END: END,
         },
     )
