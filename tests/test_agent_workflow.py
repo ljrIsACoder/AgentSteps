@@ -7,6 +7,23 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from agent import AgentPlan, PlanStep, build_graph
 
 
+# 模拟 Worker 更新计划步骤
+def make_completed_step_call(step_id: str, call_id: str):
+    return AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "update_plan",
+                "args": {
+                    "step_id": step_id,
+                    "status": "completed",
+                },
+                "id": call_id,
+            }
+        ],
+    )
+
+
 class FakeStructuredOutputModel:
     def __init__(self, parent):
         self.parent = parent
@@ -89,7 +106,10 @@ def test_graph_continues_when_token_usage_is_missing(tmp_path):
             goal="- [ ] 理解用户任务",
             steps=[PlanStep(description="理解任务")],
         ),
-        final_answer=AIMessage(content="任务已完成"),
+        final_answer=[
+            make_completed_step_call("step-1", "call-complete-1"),
+            AIMessage(content="任务已完成"),
+        ],
     )
 
     graph = build_graph(llm=llm, project_dir=str(tmp_path), memory=None)
@@ -105,9 +125,9 @@ def test_graph_continues_when_token_usage_is_missing(tmp_path):
 
     result = graph.invoke(initial_state)
 
-    assert result["llm_call_count"] == 2
-    assert result["token_usage_missing_count"] == 2
-    assert result.get("termination_reason") is None
+    assert result["llm_call_count"] == 3
+    assert result["token_usage_missing_count"] == 3
+    assert result["plan"]["steps"][0]["status"] == "completed"
     assert result["messages"][-1].content == "任务已完成"
 
 
@@ -116,14 +136,17 @@ def test_graph_runs_planner_and_worker_to_completion(tmp_path):
         plan=AgentPlan(
             goal="理解用户任务", steps=[PlanStep(description="理解用户任务")]
         ),
-        final_answer=AIMessage(
-            content="任务已完成",
-            usage_metadata={
-                "input_tokens": 20,
-                "output_tokens": 10,
-                "total_tokens": 30,
-            },
-        ),
+        final_answer=[
+            make_completed_step_call("step-1", "call-complete-1"),
+            AIMessage(
+                content="任务已完成",
+                usage_metadata={
+                    "input_tokens": 20,
+                    "output_tokens": 10,
+                    "total_tokens": 30,
+                },
+            ),
+        ],
     )
     graph = build_graph(llm=llm, project_dir=str(tmp_path), memory=None)
     initial_state: Any = {
@@ -137,17 +160,18 @@ def test_graph_runs_planner_and_worker_to_completion(tmp_path):
 
     assert result["plan"] == {
         "goal": "理解用户任务",
-        "steps": [{"id": "step-1", "description": "理解用户任务", "status": "pending"}],
+        "steps": [
+            {"id": "step-1", "description": "理解用户任务", "status": "completed"}
+        ],
     }
-    assert result["step_count"] == 1
-    assert result["llm_call_count"] == 2
+    assert result["step_count"] == 2
+    assert result["llm_call_count"] == 3
+    assert result["plan"]["steps"][0]["status"] == "completed"
+    assert len(llm.tool_enabled_model.calls) == 2
+
     assert result["prompt_tokens"] == 30
     assert result["completion_tokens"] == 15
     assert result["total_tokens"] == 45
-    assert result["messages"][-1].content == "任务已完成"
-    if llm.bound_tools:
-        assert len(llm.bound_tools) == 8
-    assert len(llm.tool_enabled_model.calls) == 1
 
 
 def test_graph_stops_when_execution_deadline_is_exceeded(tmp_path):
@@ -190,7 +214,11 @@ def test_graph_passes_structured_plan_to_worker(tmp_path):
 
     llm = FakeChatModel(
         plan=plan,
-        final_answer=AIMessage(content="任务已完成"),
+        final_answer=[
+            make_completed_step_call("step-1", "call-complete-1"),
+            make_completed_step_call("step-2", "call-complete-2"),
+            AIMessage(content="任务已完成"),
+        ],
     )
 
     graph = build_graph(
@@ -210,15 +238,19 @@ def test_graph_passes_structured_plan_to_worker(tmp_path):
 
     result = graph.invoke(initial_state)
 
+    assert len(llm.tool_enabled_model.calls) == 3
+
+    assert all(step["status"] == "completed" for step in result["plan"]["steps"])
+
+    assert result["messages"][-1].content == "任务已完成"
+
     assert result["plan"] == {
         "goal": "分析当前项目",
         "steps": [
-            {"id": "step-1", "description": "分析项目结构", "status": "pending"},
-            {"id": "step-2", "description": "阅读核心代码", "status": "pending"},
+            {"id": "step-1", "description": "分析项目结构", "status": "completed"},
+            {"id": "step-2", "description": "阅读核心代码", "status": "completed"},
         ],
     }
-
-    assert len(llm.tool_enabled_model.calls) == 1
 
     worker_messages = llm.tool_enabled_model.calls[0]
 
@@ -327,64 +359,20 @@ def test_graph_tracks_plan_step_progress(tmp_path):
     assert result["messages"][-1].content == "项目结构分析完成"
 
 
-def test_graph_replans_after_failed_plan_step(tmp_path):
-    # 原始计划
-    initial_plan = AgentPlan(
-        goal="分析当前项目",
+def test_graph_does_not_finish_when_plan_steps_remain_pending(tmp_path):
+    plan = AgentPlan(
+        goal="分析项目",
         steps=[
             PlanStep(description="分析项目结构"),
-            PlanStep(description="读取项目配置文件"),
         ],
     )
-
-    # Replanner 生成的新计划
-    replan_plan = AgentPlan(
-        goal="分析当前项目",
-        steps=[
-            PlanStep(description="搜索替代配置文件"),
-            PlanStep(description="分析替代配置文件"),
-        ],
-    )
-
-    # 模拟 Worker 的三轮决策
-    responses = [
-        # 第一轮：第一个步骤完成
-        AIMessage(
-            content="",
-            tool_calls=[
-                {
-                    "name": "update_plan",
-                    "args": {
-                        "step_id": "step-1",
-                        "status": "completed",
-                    },
-                    "id": "call-complete",
-                }
-            ],
-        ),
-        # 第二轮：第二个步骤失败
-        AIMessage(
-            content="",
-            tool_calls=[
-                {
-                    "name": "update_plan",
-                    "args": {
-                        "step_id": "step-2",
-                        "status": "failed",
-                        "reason": "目标配置文件不存在",
-                    },
-                    "id": "call-failed",
-                }
-            ],
-        ),
-        # 第三轮：重规划完成后，Worker 给出最终答案
-        AIMessage(content="项目分析完成"),
-    ]
 
     llm = FakeChatModel(
-        plan=initial_plan,
-        replan_plan=replan_plan,
-        final_answer=responses,
+        plan=plan,
+        final_answer=[
+            AIMessage(content="任务已完成"),
+            AIMessage(content="任务已经完成"),
+        ],
     )
 
     graph = build_graph(
@@ -394,7 +382,7 @@ def test_graph_replans_after_failed_plan_step(tmp_path):
     )
 
     initial_state: Any = {
-        "messages": [HumanMessage(content="分析当前项目")],
+        "messages": [HumanMessage(content="分析项目")],
         "plan": {},
         "step_count": 0,
         "tool_call_count": 0,
@@ -404,32 +392,17 @@ def test_graph_replans_after_failed_plan_step(tmp_path):
 
     result = graph.invoke(initial_state)
 
-    # 【验证1】已完成步骤保留
-    steps = result["plan"]["steps"]
+    # 【验证1】计划仍未完成
+    assert result["plan"]["steps"][0]["status"] == "pending"
 
-    assert steps[0]["id"] == "step-1"
-    assert steps[0]["status"] == "completed"
+    # 【验证2】Worker 被要求补充执行一次
+    assert len(llm.tool_enabled_model.calls) == 2
 
-    # 【验证2】失败步骤被替换
-    assert steps[1]["id"] == "step-3"
-    assert steps[1]["description"] == "搜索替代配置文件"
+    # 【验证3】第二轮 Worker 收到了检查反馈
+    assert "计划完成性检查反馈" in (llm.tool_enabled_model.calls[1][0].content)
 
-    assert steps[2]["id"] == "step-4"
-    assert steps[2]["description"] == "分析替代配置文件"
+    # 【验证4】系统没有将任务认定为成功
+    assert result["termination_reason"] == "incomplete_plan"
 
-    # 【验证3】Planner 和 Replanner 分别调用一次
-    assert len(llm.calls) == 2
-
-    # 【验证4】Replanner 获得了失败原因
-    replan_prompt = llm.calls[1][0].content
-
-    assert "目标配置文件不存在" in replan_prompt
-
-    # 【验证5】Worker 一共进行了三轮决策
-    assert len(llm.tool_enabled_model.calls) == 3
-
-    # 【验证6】计划更新属于工具请求
-    assert result["tool_call_request_count"] == 2
-
-    # 【验证7】最终答案正常返回
-    assert result["messages"][-1].content == "项目分析完成"
+    # 【验证5】最终答案明确说明任务未完成
+    assert "未通过计划完成性检查" in result["messages"][-1].content

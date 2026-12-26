@@ -132,3 +132,19 @@ history_summary_prompt_template = """
 提炼核心结论：
 ${history_text}
 """
+
+# ============================================================
+# Completion Check：计划完成性检查反馈
+# ============================================================
+
+completion_feedback_prompt_template = """
+【计划完成性检查反馈】
+${feedback}
+
+执行要求：
+1. 不要忽略尚未完成的计划步骤。
+2. 继续执行 pending 和 in_progress 状态的步骤。
+3. 只有取得充分执行依据后，才能调用 update_plan 标记 completed。
+4. 如果确实无法完成，调用 update_plan 标记 failed 并提供原因。
+5. 在所有计划步骤完成之前，不要向用户声称任务已经完成。
+"""

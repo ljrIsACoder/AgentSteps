@@ -22,6 +22,7 @@ from agent import (
     reject_mixed_tools,
     replanner_node,
     should_replan_after_plan_update,
+    verify_plan_completion_node,
 )
 from tool_result import ErrorCode
 
@@ -261,7 +262,7 @@ def test_should_continue_ends_without_tool_calls_or_after_step_limit():
         "termination_reason": "step_limit",
     }
 
-    assert should_continue(no_tool_state) == "__end__"  # type: ignore[arg-type]
+    assert should_continue(no_tool_state) == "verify_plan_completion_node"  # type: ignore[arg-type]
     assert should_continue(at_limit_state) == "__end__"  # type: ignore[arg-type]
 
 
@@ -661,3 +662,75 @@ def test_should_replan_after_plan_update():
     assert should_replan_after_plan_update(failed_state) == "replanner_node"
 
     assert should_replan_after_plan_update(normal_state) == "compress_node"
+
+
+def test_verify_plan_completion_passes_when_all_steps_completed():
+    state: Any = {
+        "messages": [AIMessage(content="任务已完成")],
+        "plan": {
+            "goal": "分析项目",
+            "steps": [
+                {
+                    "id": "step-1",
+                    "description": "分析项目结构",
+                    "status": "completed",
+                }
+            ],
+        },
+    }
+
+    result = verify_plan_completion_node(state)
+
+    assert result["completion_verified"] is True
+    assert result["completion_feedback"] is None
+
+
+def test_verify_plan_completion_returns_feedback_for_unfinished_steps():
+    state: Any = {
+        "messages": [AIMessage(content="任务已完成")],
+        "plan": {
+            "goal": "分析项目",
+            "steps": [
+                {
+                    "id": "step-1",
+                    "description": "分析项目结构",
+                    "status": "completed",
+                },
+                {
+                    "id": "step-2",
+                    "description": "检查核心代码",
+                    "status": "pending",
+                },
+            ],
+        },
+    }
+
+    result = verify_plan_completion_node(state)
+
+    assert result["completion_verified"] is False
+    assert result["completion_retry_count"] == 1
+    assert "step-2" in result["completion_feedback"]
+
+
+def test_verify_plan_completion_stops_after_retry_limit():
+    state: Any = {
+        "messages": [AIMessage(content="任务已经完成", id="answer-1")],
+        "plan": {
+            "goal": "分析项目",
+            "steps": [
+                {
+                    "id": "step-1",
+                    "description": "分析项目结构",
+                    "status": "pending",
+                }
+            ],
+        },
+        "completion_retry_count": 1,
+    }
+
+    result = verify_plan_completion_node(state)
+
+    assert result["termination_reason"] == "incomplete_plan"
+    assert result["completion_verified"] is False
+    assert "未通过计划完成性检查" in result["messages"][0].content
+    assert result["messages"][0].id == "answer-1"
